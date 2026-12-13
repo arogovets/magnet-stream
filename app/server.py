@@ -33,7 +33,7 @@ import subs  # noqa: E402
 import sync  # noqa: E402
 import langid  # noqa: E402
 
-VERSION = "1.6.1"
+VERSION = "1.6.2"
 ROOT = Path(os.environ.get("MOVIENIGHT_ROOT") or APP_DIR.parent)
 DATA = Path(os.environ.get("MOVIENIGHT_DATA") or ROOT / "data")
 TOOLS_DIR = Path(os.environ.get("MOVIENIGHT_TOOLS") or ROOT / "tools")
