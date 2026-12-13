@@ -60,6 +60,13 @@ iPhones can also use `http://<mac-name>.local:8765/`.
 - Settings in `~/Movies/MovieNight/config.json`: `"subtitle_languages": ["en", "ru"]` and
   `"subtitle_default": "en"`, `"ru"` or `"off"`.
 
+## Series
+
+A magnet link for a season pack becomes one entry per episode. Only the episode you watch is downloaded,
+plus the next one in the background; the rest waits until you pick it. The TV groups episodes under their
+series, shows what's watched and where to go on, and plays the next episode by itself (10-second countdown,
+or *Cancel*). Subtitles are found for each episode. Episode files sent from the phone join their series.
+
 ## Also
 
 - Plays the film while it downloads (sequential download, jumps ahead when you seek).

@@ -39,6 +39,12 @@ button.primary { background: var(--accent); color:#111; }
 .warn { background:#3a2a1c; color:#ffd3a8; border-radius: 12px; padding: 10px 12px; margin-top: 12px; font-size: 15px; }
 .live { background:#173326; color:#b9f5d4; border-radius: 12px; padding: 12px; margin-top: 12px; font-size: 16px; }
 .live b { color:#fff; }
+.eps { margin-top: 12px; }
+.ep { display:flex; align-items:center; gap:10px; padding: 9px 0; border-top: 1px solid var(--line); font-size: 15px; }
+.ep .lbl { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.ep .st { color: var(--muted); font-size: 13px; white-space:nowrap; }
+.ep button { padding: 7px 12px; font-size: 14px; flex: none; }
+.ep.cur .lbl { font-weight: 700; color: var(--accent); }
 .info { background:#1d2433; color:#cfd6e4; border-radius: 12px; padding: 10px 12px; margin-top: 12px; font-size: 15px; }
 .opt { display:flex; gap:10px; align-items:flex-start; margin-top: 14px; font-size: 15px; color: var(--muted); cursor:pointer; }
 .opt input { width: 22px; height: 22px; margin: 1px 0 0; accent-color: var(--accent); flex: none; }
@@ -83,6 +89,7 @@ button.wide { width: 100%; }
     <div class="bar"><div id="t-bar"></div></div>
     <div class="row"><span id="t-pct"></span><span id="t-speed"></span><span id="t-peers"></span></div>
     <div class="live hidden" id="t-live"></div>
+    <div class="eps hidden" id="t-eps"></div>
     <div class="warn hidden" id="t-warn"></div>
     <div class="note">You can close this page or lock the phone: the computer keeps downloading. The film comes over your hotspot's mobile data, and sharing to others is kept small and stops when the film is complete.</div>
     <div class="actions"><button id="t-another">Stream another</button></div>
@@ -474,11 +481,13 @@ function showTorrent(uid, name) {
         $("t-speed").textContent = t.state === "done" ? "Complete" : ((t.down || 0) / 1e6).toFixed(1) + " MB/s";
         $("t-peers").textContent = t.state === "done" ? "" : peers;
       }
-      if (t.movie_ready) {
-        const m = await api("GET", "/api/movie/" + uid);
+      const eps = t.items || [];
+      if (eps.length) showEpisodes(t, eps);
+      if (t.movie_ready && (!eps.length || t.focus)) {
+        const m = await api("GET", "/api/movie/" + (eps.length ? t.focus : uid));
         const pb = m.playback || {}, box = $("t-live");
         if (m.state === "error") { box.className = "warn"; box.innerHTML = "Problem: " + escapeHtml(m.error || ""); }
-        else if (pb.ready) { box.className = "live"; box.innerHTML = "&#9654; <b>Ready on the TV</b>: press Play there. It keeps downloading while you watch."; }
+        else if (pb.ready) { box.className = "live"; box.innerHTML = "&#9654; <b>Ready on the TV</b>" + (m.series ? " (" + escapeHtml(m.series.label) + ")" : "") + ": press Play there. It keeps downloading while you watch."; }
         else { box.className = "info"; box.innerHTML = escapeHtml(pb.message || "Getting ready to play…"); }
       }
       tTimer = setTimeout(tick, t.state === "done" ? 15000 : 2000);
@@ -486,6 +495,28 @@ function showTorrent(uid, name) {
   };
   tick();
 }
+// A season pack: every episode, how far along it is, and a button that puts it on the TV.
+function showEpisodes(t, eps) {
+  $("t-name").textContent = (t.series || t.name || "Series") + " · " + eps.length + " episodes";
+  const box = $("t-eps");
+  box.classList.remove("hidden");
+  box.innerHTML = eps.map(e => {
+    const pct = Math.floor(100 * (e.received || 0) / (e.size || 1));
+    const st = e.finished ? "watched" : e.ready ? "ready" : e.done ? "downloaded" : e.wanted ? "downloading " + pct + "%"
+      : (pct ? pct + "% here" : "not downloaded");
+    const cur = t.focus === e.mid;
+    return '<div class="ep' + (cur ? " cur" : "") + '"><span class="lbl">' + escapeHtml(e.label) +
+      (e.episode_title ? " · " + escapeHtml(e.episode_title) : "") + '</span><span class="st">' + st +
+      '</span><button type="button" data-mid="' + e.mid + '">' + (cur ? "On TV" : "Watch") + "</button></div>";
+  }).join("");
+}
+$("t-eps").addEventListener("click", async (ev) => {
+  const b = ev.target.closest("button[data-mid]");
+  if (!b) return;
+  b.disabled = true; b.textContent = "…";
+  try { await api("POST", "/api/movie/" + b.dataset.mid + "/select", {}); b.textContent = "On TV"; }
+  catch (e) { b.textContent = "Try again"; b.disabled = false; }
+});
 $("t-another").addEventListener("click", () => { clearTimeout(tTimer); $("tprog").classList.add("hidden"); $("pick").classList.remove("hidden"); $("magnet").value = ""; });
 // A shortcut can open this page as /?magnet=… to fill the box in.
 try { const qm = new URLSearchParams(location.search).get("magnet"); if (qm) $("magnet").value = qm; } catch (e) {}
