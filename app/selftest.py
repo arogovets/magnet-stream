@@ -496,7 +496,7 @@ def run(srv) -> dict:
                 c["m"] = max([subs.release_score(x, "Inception.2010.720p.BluRay.x264-PAHE.in.mkv", {"group": "PAHE.in"})
                               for x in c["releases"]] or [0])
             best = max(lst, key=lambda c: c["m"])
-            fname, data = subs.unzip_best(subs.http_get(best["zip"], referer=best["page"]))
+            fname, data = subs.unzip_best(subs.yify_download(best))
             cues = subs.parse_any(data, fname)
             lang, _ = subs.detect_language(cues)
             got.append(lang == want and len(cues) > 500)

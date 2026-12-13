@@ -778,6 +778,24 @@ def yify_list(imdb: str, lang_name: str = "english") -> list[dict]:
     return []
 
 
+def yify_download(c: dict) -> bytes:
+    """A YIFY subtitle's zip. Its name usually follows the subtitle page's; when YIFY renamed the film
+    ("Dune" became "Dune: Part One") the zip kept the old name, so the real link is read off the page."""
+    try:
+        return http_get(c["zip"], referer=c["page"], timeout=30)
+    except urllib.error.HTTPError as e:
+        if e.code != 404:
+            raise
+        missing = e
+    page = http_get(c["page"], timeout=20).decode("utf-8", "replace")
+    m = re.search(r'href="((?:https?://[^"/]+)?/subtitle/[^"]+\.zip)"', page)
+    if not m:
+        raise missing
+    url = m.group(1) if m.group(1).startswith("http") else c["page"].split("/subtitles/")[0] + m.group(1)
+    c["zip"] = url
+    return http_get(url, referer=c["page"], timeout=30)
+
+
 def unzip_best(blob: bytes) -> tuple[str, bytes] | None:
     try:
         z = zipfile.ZipFile(io.BytesIO(blob))
@@ -1044,7 +1062,7 @@ def online_subtitles(src: Path, name: str, info: dict, ident: dict | None, confi
         tried += 1
         try:
             if c["provider"] == "yify":
-                blob = http_get(c["zip"], referer=c["page"], timeout=30)
+                blob = yify_download(c)
                 picked = unzip_best(blob)
                 if not picked:
                     continue
