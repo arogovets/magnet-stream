@@ -22,7 +22,7 @@ video::cue { font-size: 4.4vh; background: rgba(0,0,0,0.6); }
   text-shadow: 0 0 0.12em #000, 0 0 0.12em #000, 0.04em 0.04em 0.08em #000; margin-top: 0.12em; }
 
 /* Full-screen panels (waiting / preparing / ready) */
-#screen { position: absolute; left: 0; top: 0; right: 0; bottom: 0; z-index: 10; padding: 6vh 7vw;
+#screen { position: absolute; left: 0; top: 0; right: 0; bottom: 0; z-index: 10; padding: 6vh 7vw; overflow-y: auto;
   background: #0b0d12; background: -webkit-linear-gradient(top, #111521, #07080c); background: linear-gradient(#111521, #07080c); }
 .brand { font-size: 2.6vh; letter-spacing: 0.3em; text-transform: uppercase; color: #8b93a7; }
 h1 { font-size: 7vh; margin: 2.5vh 0 1vh 0; font-weight: 700; line-height: 1.1; }
@@ -44,6 +44,11 @@ h1 { font-size: 7vh; margin: 2.5vh 0 1vh 0; font-weight: 700; line-height: 1.1; 
 .btn.focused { border-color: #fff; background: #3b4766; color: #fff; -webkit-transform: scale(1.06); transform: scale(1.06); }
 .btn.primary.focused { background: #ffe680; color: #000; border-color: #fff; }
 .list .btn { display: block; width: 70vw; text-align: left; }
+.ep .st { float: right; margin-left: 2vw; font-weight: 400; color: #8b93a7; }
+.ep.focused .st { color: #dfe4ee; }
+.ep.watched { color: #9aa3b5; }
+.eptitle { font-size: 4vh; color: #e9ecf3; margin: 0 0 1vh 0; }
+#overlay .count { font-size: 10vh; font-weight: 700; color: #ffd84d; margin: 2vh 0 3vh 0; }
 
 /* Playback controls */
 #controls { position: absolute; left: 0; right: 0; bottom: 0; z-index: 20; padding: 3vh 4vw 4vh 4vw;
@@ -199,7 +204,11 @@ h1 { font-size: 7vh; margin: 2.5vh 0 1vh 0; font-weight: 700; line-height: 1.1; 
   function setFocus(el) {
     if (focused && focused !== el) focused.classList.remove("focused");
     focused = el;
-    if (el) { el.classList.add("focused"); try { el.focus(); } catch (e) {} }
+    if (el) {
+      el.classList.add("focused");
+      try { el.focus(); } catch (e) {}
+      if (S.mode !== "player" && el.scrollIntoView) { try { el.scrollIntoView({ block: "nearest" }); } catch (e2) { try { el.scrollIntoView(false); } catch (e3) {} } }
+    }
   }
   function ensureFocus(preferId) {
     var list = focusables();
@@ -263,6 +272,7 @@ h1 { font-size: 7vh; margin: 2.5vh 0 1vh 0; font-weight: 700; line-height: 1.1; 
 
   function onKey(k, repeat) {
     if (!overlay.classList.contains("hidden")) {
+      if (k === "back" && S.overlayKind === "next") { act("next-cancel"); return true; }
       if (k === "left" || k === "right" || k === "up" || k === "down") { moveFocus(k); return true; }
       if (k === "ok") { if (focused) activate(focused); return true; }
       return k !== "back";
@@ -336,8 +346,11 @@ h1 { font-size: 7vh; margin: 2.5vh 0 1vh 0; font-weight: 700; line-height: 1.1; 
       case "menu": pause(); saveProgress(); showScreen(); break;
       case "start": enterPlayer(el && el.getAttribute("data-at") ? parseFloat(el.getAttribute("data-at")) : 0); break;
       case "watch-now": enterPlayer(resumePoint()); break;
-      case "pick": xhr("POST", "/api/movie/" + el.getAttribute("data-id") + "/select", {}, function () { S.movie = null; S.forceId = el.getAttribute("data-id"); poll(); }); break;
-      case "library": S.view = "library"; renderScreen(); break;
+      case "pick": pickId(el.getAttribute("data-id"), false); break;
+      case "library": S.view = "library"; setFocus(null); renderScreen(); break;
+      case "series": S.view = "series"; S.seriesKey = el.getAttribute("data-key"); setFocus(null); renderScreen(); break;
+      case "next-now": playNext(el.getAttribute("data-id")); break;
+      case "next-cancel": clearInterval(S.nextTimer); hideOverlay("next"); break;
       case "home": S.view = null; renderScreen(); break;
       case "retry-subs": xhr("POST", "/api/movie/" + m.id + "/retry-subs", {}, function () { toast("Searching again for subtitles…"); poll(); }); break;
       case "screen-subs": cycleSubs(true); renderScreen(); break;
@@ -365,31 +378,31 @@ h1 { font-size: 7vh; margin: 2.5vh 0 1vh 0; font-weight: 700; line-height: 1.1; 
     }, 6000);
   }
 
-  function pickMovie(st) {
-    var want = S.forceId || params.movie, i;
-    if (want && st.movies) for (i = 0; i < st.movies.length; i++) if (st.movies[i].id === want) return st.movies[i];
-    if (want) {
-      // hidden movies (self-test) need the full list
-      return S.movie && S.movie.id === want ? S.movie : null;
-    }
-    return st.current;
-  }
-
   function onState(st) {
-    var m = pickMovie(st);
-    if (!m && (S.forceId || params.movie)) {
-      xhr("GET", "/api/movie/" + (S.forceId || params.movie), null, function (err, data) { if (!err) { S.movie = data; afterMovieUpdate(); } });
-      return;
-    }
-    var changed = !S.movie || !m || S.movie.id !== m.id;
-    var prev = S.movie;
+    // something was picked (or arrived) after this TV picked its own: follow it
+    if (S.forceId && st.current && st.current.id !== S.forceId && (st.current_at || 0) > (S.pickedAt || 0)) S.forceId = null;
+    var want = S.forceId || params.movie;
+    if (want && (!st.current || st.current.id !== want)) { fetchMovie(want); return; }  // not the current one
+    var m = st.current, prev = S.movie;
+    if (S.mode === "player" && (!m || !prev || prev.id !== m.id)) return;  // keep playing what we're playing
     S.movie = m;
-    if (S.mode === "player") {
-      if (changed) return;  // keep playing what we're playing
-      afterMovieUpdate(prev);
-      return;
-    }
     afterMovieUpdate(prev);
+  }
+  function fetchMovie(id) {
+    xhr("GET", "/api/movie/" + id, null, function (err, data) {
+      if (err || !data) return;
+      var prev = S.movie;
+      if (S.mode === "player" && prev && prev.id !== data.id) return;
+      S.movie = data;
+      afterMovieUpdate(prev);
+    });
+  }
+  function pickId(id, autoplay) {
+    S.view = null;
+    S.autoNext = autoplay ? id : null;
+    xhr("POST", "/api/movie/" + id + "/select", {}, function (err, r) {
+      S.movie = null; S.forceId = id; S.pickedAt = (r && r.current_at) || 0; setFocus(null); poll();
+    });
   }
 
   function afterMovieUpdate(prev) {
@@ -407,6 +420,11 @@ h1 { font-size: 7vh; margin: 2.5vh 0 1vh 0; font-weight: 700; line-height: 1.1; 
     }
     if (m && prev && prev.id === m.id) { adoptServerTrack(m); adoptServerAudio(m); }
     if (m) chooseTrack();
+    if (S.autoNext && m && m.id === S.autoNext && S.mode !== "player" && pickSource(m)) {
+      S.autoNext = null;
+      enterPlayer(resumePoint());
+      return;
+    }
     if (S.mode === "player") {
       var ct = currentTrack();  // also reload when the same track got re-timed (its url carries ?v=)
       if (S.trackId && (S.loadedTrack !== S.trackId || (ct && S.loadedUrl !== ct.url))) attachSubs();
@@ -507,16 +525,36 @@ h1 { font-size: 7vh; margin: 2.5vh 0 1vh 0; font-weight: 700; line-height: 1.1; 
     var info = S.info || {};
     var ups = st.uploads || [];
     h.push('<div class="brand">Movie Night</div>');
+    if (S.view === "series") {
+      var eps = seriesEpisodes(st.movies || [], S.seriesKey);
+      if (eps.length) {
+        var up = nextUp(eps);
+        h.push("<h1>" + esc(eps[0].title) + "</h1><div class=\"list row\">");
+        for (var j = 0; j < eps.length; j++) {
+          var e = eps[j], sr = e.series;
+          h.push('<button class="btn focusable ep' + (e.finished ? " watched" : "") + '" id="ep-' + e.id + '" data-act="pick" data-id="' + e.id + '">' +
+                 esc(sr.label) + (sr.episode_title ? " &middot; " + esc(sr.episode_title) : "") + '<span class="st">' + esc(episodeState(e)) + "</span></button>");
+        }
+        h.push('<button class="btn focusable" data-act="library">All movies and series</button></div>');
+        return paint(h, up ? "ep-" + up.id : null);
+      }
+      S.view = "library";
+    }
     if (S.view === "library" && st.movies && st.movies.length) {
-      h.push("<h1>Choose a movie</h1><div class=\"list row\">");
-      for (var i = 0; i < st.movies.length; i++) {
-        var mv = st.movies[i];
-        h.push('<button class="btn focusable" data-act="pick" data-id="' + mv.id + '">' + esc(mv.title) + (mv.year ? " (" + mv.year + ")" : "") + "</button>");
+      h.push("<h1>Movies and series</h1><div class=\"list row\">");
+      var groups = libraryGroups(st.movies);
+      for (var i = 0; i < groups.length; i++) {
+        var g = groups[i], mv = g.movie;
+        if (g.eps) {
+          var nx = nextUp(g.eps);
+          h.push('<button class="btn focusable" data-act="series" data-key="' + esc(g.key) + '">' + esc(g.title) + ' <span class="small">&middot; ' +
+                 g.eps.length + (g.eps.length === 1 ? " episode" : " episodes") + (nx ? " &middot; next " + esc(nx.series.label) : "") + "</span></button>");
+        } else {
+          h.push('<button class="btn focusable" data-act="pick" data-id="' + mv.id + '">' + esc(mv.title) + (mv.year ? " (" + mv.year + ")" : "") + "</button>");
+        }
       }
       h.push('<button class="btn focusable" data-act="home">Back</button></div>');
-      screenEl.innerHTML = h.join("");
-      setFocus(null); ensureFocus();
-      return;
+      return paint(h, null);
     }
     if (!m) {
       h.push('<div class="panel-flex row">');
@@ -532,9 +570,10 @@ h1 { font-size: 7vh; margin: 2.5vh 0 1vh 0; font-weight: 700; line-height: 1.1; 
       setFocus(null);
       return;
     }
-    var pb = m.playback || {}, sub = m.subtitles || {};
-    var title = esc(m.title) + (m.year ? ' <span style="color:#8b93a7">(' + m.year + ")</span>" : "");
+    var pb = m.playback || {}, sub = m.subtitles || {}, ser = m.series;
+    var title = esc(m.title) + (m.year && !ser ? ' <span style="color:#8b93a7">(' + m.year + ")</span>" : "");
     h.push("<h1>" + title + "</h1>");
+    if (ser) h.push('<div class="eptitle">' + esc(ser.label) + (ser.episode_title ? " &middot; " + esc(ser.episode_title) : "") + "</div>");
     if (m.state === "error") {
       h.push('<div class="sub warn">Something went wrong preparing this movie:</div><div class="sub">' + esc(m.error) + "</div>");
       h.push('<div class="row"><button class="btn focusable primary" data-act="reload">Try again</button></div>');
@@ -544,7 +583,13 @@ h1 { font-size: 7vh; margin: 2.5vh 0 1vh 0; font-weight: 700; line-height: 1.1; 
       h.push('<div class="meter"><div style="width:' + pct + '%"></div></div>');
       h.push('<div class="sub small">' + esc(eta(pb.eta)) + (pb.reasons && pb.reasons.length ? " &middot; " + esc(pb.reasons[0]) : "") + "</div>");
       h.push(subsLine(sub));
-      h.push('<div class="sub small row">' + (m.live ? "It can start as soon as the beginning of the movie has arrived from your phone." : "Playback starts as soon as the first minute is ready.") + " This screen updates by itself.</div>");
+      h.push('<div class="sub small row">' + (m.live ? (m.source === "torrent" ? "It can start as soon as the beginning has downloaded." : "It can start as soon as the beginning of the movie has arrived from your phone.") : "Playback starts as soon as the first minute is ready.") + " This screen updates by itself.</div>");
+      if (ser || (st.movies && st.movies.length > 1)) {
+        h.push('<div class="row">');
+        if (ser) h.push('<button class="btn focusable" data-act="series" data-key="' + esc(ser.key) + '">Episodes</button>');
+        if (st.movies && st.movies.length > 1) h.push('<button class="btn focusable" data-act="library">Library</button>');
+        h.push("</div>");
+      }
     } else {
       var at = resumePoint();
       h.push('<div class="sub">' + (m.duration ? fmt(m.duration) + " &middot; " : "") + esc(readyNote(pb)) + "</div>");
@@ -563,19 +608,91 @@ h1 { font-size: 7vh; margin: 2.5vh 0 1vh 0; font-weight: 700; line-height: 1.1; 
       h.push('<button class="btn focusable" data-act="screen-subs">Subtitles: ' + esc(tr ? shortLabel(tr) : "Off") + "</button>");
       if ((m.audio || []).length > 1) h.push('<button class="btn focusable" data-act="screen-audio">Audio: ' + esc(audioLabel()) + "</button>");
       if (sub.state === "done" || sub.state === "none" || sub.state === "error") h.push('<button class="btn focusable" data-act="retry-subs">Search subtitles again</button>');
-      if (st.movies && st.movies.length > 1) h.push('<button class="btn focusable" data-act="library">Other movies</button>');
+      if (m.next) h.push('<button class="btn focusable" data-act="next-now" data-id="' + m.next.id + '">Next: ' + esc(m.next.label) + "</button>");
+      if (ser) h.push('<button class="btn focusable" data-act="series" data-key="' + esc(ser.key) + '">Episodes</button>');
+      if (st.movies && st.movies.length > 1) h.push('<button class="btn focusable" data-act="library">Library</button>');
       h.push('<button class="btn focusable" data-act="renderer">Subtitle display: ' + (S.renderer === "native" ? "TV built-in" : "Large (page)") + "</button>");
       h.push("</div>");
     }
     if (m.live) h.push(liveLine(m)); else if (ups.length) h.push(uploadLine(ups[0]));
-    var keep = focused && focused.getAttribute ? (focused.getAttribute("data-act") + "|" + (focused.getAttribute("data-at") || "")) : null;
+    paint(h, focusId);
+  }
+  // Draw the screen and keep the focus on the same button (the screen redraws on every poll).
+  function paint(h, focusId) {
+    var sig = function (el) { return [el.getAttribute("data-act"), el.getAttribute("data-at"), el.getAttribute("data-id"), el.getAttribute("data-key")].join("|"); };
+    var keep = focused && focused.getAttribute && screenEl.contains(focused) ? sig(focused) : null;
+    var top = screenEl.scrollTop;
     screenEl.innerHTML = h.join("");
+    screenEl.scrollTop = top;
     focused = null;
     if (keep) {
       var all = screenEl.querySelectorAll(".focusable");
-      for (var j = 0; j < all.length; j++) if ((all[j].getAttribute("data-act") + "|" + (all[j].getAttribute("data-at") || "")) === keep) { setFocus(all[j]); break; }
+      for (var j = 0; j < all.length; j++) if (sig(all[j]) === keep) { setFocus(all[j]); break; }
     }
     ensureFocus(focusId);
+  }
+
+  // ------------------------------------------------------------ series
+  function libraryGroups(list) {  // newest first; a series is one entry, where its newest episode is
+    var out = [], byKey = {};
+    for (var i = 0; i < list.length; i++) {
+      var m = list[i];
+      if (m.series) {
+        var g = byKey[m.series.key];
+        if (!g) { g = byKey[m.series.key] = { key: m.series.key, title: m.title, eps: [] }; out.push(g); }
+        g.eps.push(m);
+      } else out.push({ movie: m });
+    }
+    for (var k in byKey) if (byKey.hasOwnProperty(k)) byKey[k].eps.sort(epOrder);
+    return out;
+  }
+  function epOrder(a, b) { return (a.series.season - b.series.season) || (a.series.episode - b.series.episode); }
+  function seriesEpisodes(list, key) {
+    var eps = [];
+    for (var i = 0; i < list.length; i++) if (list[i].series && list[i].series.key === key) eps.push(list[i]);
+    return eps.sort(epOrder);
+  }
+  function nextUp(eps) {  // where to go on: an episode in progress, else the one after the last one watched
+    var last = -1;
+    for (var i = 0; i < eps.length; i++) {
+      if (eps[i].position > 30 && !eps[i].finished) return eps[i];
+      if (eps[i].finished) last = i;
+    }
+    return eps[last + 1] || eps[0] || null;
+  }
+  function episodeState(e) {
+    if (e.finished) return "\u2713 watched";
+    if (e.position > 30 && e.duration) return fmt(Math.max(0, e.duration - e.position)) + " left";
+    if (e.state === "error") return "problem";
+    if (e.ready) return "ready";
+    if (e.live) {
+      var pct = Math.round((e.received || 0) * 100);
+      return e.queued ? (pct ? "downloaded " + pct + "%" : "not downloaded yet") : "downloading " + pct + "%";
+    }
+    return e.queued ? "downloaded" : "getting ready";
+  }
+  // The end of an episode: the next one in 10 seconds (or now, or not at all).
+  function offerNext(nx) {
+    var left = 10;
+    showOverlay("next", '<div class="sub">Next episode</div><h1>' + esc(nx.label) + (nx.episode_title ? " &middot; " + esc(nx.episode_title) : "") +
+      '</h1><div class="count" id="next-count">' + left + '</div><div class="row"><button class="btn focusable primary" id="next-now" data-act="next-now" data-id="' + nx.id +
+      '">Play now</button><button class="btn focusable" data-act="next-cancel">Cancel</button></div>', "next-now");
+    clearInterval(S.nextTimer);
+    S.nextTimer = setInterval(function () {
+      left--;
+      var c = $("next-count");
+      if (c) c.innerHTML = String(Math.max(0, left));
+      if (left <= 0) playNext(nx.id);
+    }, 1000);
+  }
+  function playNext(id) {
+    clearInterval(S.nextTimer);
+    hideOverlay("next");
+    S.wantPlaying = false;
+    try { video.pause(); } catch (e) {}
+    if (S.mode === "player") { S.mode = "screen"; hideControls(true); screenEl.classList.remove("hidden"); }
+    screenEl.innerHTML = '<div class="brand">Movie Night</div><h1>Next episode&hellip;</h1>';
+    pickId(id, true);  // plays by itself as soon as it can
   }
   function readyNote(pb) {
     if (S.movie && S.movie.live) return "Ready to play while the rest arrives from your phone";
@@ -638,7 +755,7 @@ h1 { font-size: 7vh; margin: 2.5vh 0 1vh 0; font-weight: 700; line-height: 1.1; 
     goFullscreen();
     S.mode = "player";
     screenEl.classList.add("hidden");
-    $("c-title").innerHTML = esc(m.title) + (m.year ? " (" + m.year + ")" : "");
+    $("c-title").innerHTML = esc(m.title) + (m.series ? " &middot; " + esc(m.series.label) : (m.year ? " (" + m.year + ")" : ""));
     applySubStyle();
     updateLiveBar();
     updateAudioButton();
@@ -926,7 +1043,10 @@ h1 { font-size: 7vh; margin: 2.5vh 0 1vh 0; font-weight: 700; line-height: 1.1; 
   video.addEventListener("pause", updatePlayButton);
   video.addEventListener("waiting", function () { $("buffering").classList.remove("hidden"); });
   video.addEventListener("seeked", function () { $("buffering").classList.add("hidden"); renderSubs(true); });
-  video.addEventListener("ended", function () { S.wantPlaying = false; savePrefs({ position: 0, finished: true }); showControls("b-play"); updatePlayButton(); });
+  video.addEventListener("ended", function () {
+    S.wantPlaying = false; savePrefs({ position: 0, finished: true }); showControls("b-play"); updatePlayButton();
+    if (S.movie && S.movie.next) offerNext(S.movie.next);
+  });
   video.addEventListener("error", function () {
     if (S.mode !== "player" || S.hls) return;
     var e = video.error, code = e ? e.code : 0;

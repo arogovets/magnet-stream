@@ -171,6 +171,24 @@ def release_names_check(srv):
     return got == want, " | ".join(" / ".join(x) for x in got)
 
 
+def episodes_check(srv):
+    """A season pack: its episodes in order, the sample left out; a film is no episode; a file called just
+    "05.mkv" takes its series and season from the torrent's name."""
+    files = [(0, "Show.Name.S01.1080p/Show.Name.S01E02.1080p.WEB.mkv", 900 << 20),
+             (1, "Show.Name.S01.1080p/Show.Name.S01E01.1080p.WEB.mkv", 910 << 20),
+             (2, "Show.Name.S01.1080p/Sample/show.name.s01e01.sample.mkv", 20 << 20),
+             (3, "Show.Name.S01.1080p/Show.Name.S01E10.1080p.WEB.mkv", 880 << 20)]
+
+    class Pack:
+        uid, name = "f" * 16, "Show.Name.S01.1080p.WEB"
+    order = [srv.ep_label(info) for _, info in srv.TorrentHooks().pick_files(Pack(), files)]
+    film = srv.subs.episode_of("Incendies.2010.1080p.BluRay.x264.mkv")
+    bare = srv.subs.episode_of("05.mkv", "Severance Season 2 1080p")
+    bare_t = bare and (bare["title"], bare["season"], bare["episode"])
+    return (order == ["S01E01", "S01E02", "S01E10"] and film is None and bare_t == ("Severance", 2, 5),
+            f"season pack: {order}; a film: {film}; '05.mkv' in 'Severance Season 2': {bare_t}")
+
+
 def stream_check(srv, base: str, work: Path):
     """Send an MP4 whose index is at the end the way the phone page does (index first, then the start)
     and check that the TV could start before the upload finished, and that a read of a part that
@@ -437,6 +455,10 @@ def run(srv) -> dict:
         ok("audio_named_from_release", *release_names_check(srv))
     except Exception as e:  # noqa: BLE001
         ok("audio_named_from_release", False, e)
+    try:
+        ok("episodes_recognised", *episodes_check(srv))
+    except Exception as e:  # noqa: BLE001
+        ok("episodes_recognised", False, e)
 
     # 9) torrents: the engine is running and this network reaches the DHT and trackers
     try:

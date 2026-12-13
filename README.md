@@ -12,6 +12,11 @@ timed line by line to the film's own audio.
   and over the whole film at the end.
 - **Audio tracks**: starts with the film's original language (or English). Tracks without a language tag
   are identified by listening (Whisper tiny) and by the release name ("Dub + Original").
+- **Series**: a magnet link for a season pack becomes one entry per episode. Only the episode you watch is
+  downloaded, plus the next one in the background (the rest waits until you pick it, so a season doesn't eat
+  mobile data). The TV groups episodes under their series, shows what's watched and where to go on, and plays
+  the next episode by itself (10-second countdown). Subtitles are found per episode. Episode files sent from
+  the phone join their series too.
 - Converts what the TV can't play (HEVC, AC3/DTS, MKV/AVI) to H.264/AAC on the fly; plays the rest as is.
 
 ## Branches

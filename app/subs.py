@@ -388,8 +388,78 @@ def parse_release(filename: str) -> dict:
     return info
 
 
+_EP_MARK = re.compile(r"(?i)(?:\bS(\d{1,2})[ ._-]?E(\d{1,3})\b|\b(\d{1,2})x(\d{2,3})\b)")
+
+
+def _guessit(name: str) -> dict:
+    try:
+        from guessit import guessit  # type: ignore
+        return dict(guessit(name))
+    except Exception:  # noqa: BLE001 - guessit is optional
+        return {}
+
+
+def _first(v):
+    return v[0] if isinstance(v, list) and v else v
+
+
+def _guess_episode(name: str) -> dict | None:
+    g = _guessit(name)
+    ep, season = g.get("episode"), g.get("season")
+    if g.get("type") != "episode" or ep is None:
+        m = _EP_MARK.search(name)
+        if not m:
+            return None
+        season, ep = int(m.group(1) or m.group(3)), int(m.group(2) or m.group(4))
+        g["title"] = re.sub(r"[._]+", " ", name[:m.start()].split("/")[-1]).strip(" -") or None
+    eps = ep if isinstance(ep, list) else [ep]
+    return {"title": g.get("title") if isinstance(g.get("title"), str) else None,
+            "season": _first(season) if isinstance(_first(season), int) else None,
+            "episode": int(eps[0]), "episodes": [int(e) for e in eps],
+            "episode_title": g.get("episode_title") if isinstance(g.get("episode_title"), str) else None,
+            "year": g.get("year") if isinstance(g.get("year"), int) else None}
+
+
+def episode_of(rel: str, context: str = "") -> dict | None:
+    """Series, season and episode of a video file, from its path (inside a torrent, with the torrent's name
+    as context for files called just "02 - Pilot.mkv"). None when it isn't an episode."""
+    path = strip_site_prefix(rel.replace("\\", "/"))
+    own = _guess_episode(path)
+    if not own:
+        return None
+    # A file name with its own "S01E02" and a title before it says everything; otherwise the torrent's
+    # name knows the series ("Breaking Bad Season 1 720p" around "02 - Cat's in the Bag.mkv").
+    marked = bool(_EP_MARK.search(path.split("/")[-1]))
+    if context and (not marked or not own["title"]):
+        c = _guessit(strip_site_prefix(context) + ".mkv")
+        ctitle = c.get("title") if isinstance(c.get("title"), str) else None
+        if ctitle:
+            if own["title"] and series_key(own["title"]) != series_key(ctitle) and not own["episode_title"]:
+                own["episode_title"] = own["title"]  # what the file called itself is the episode's name
+            own["title"] = ctitle
+            if own["season"] is None and isinstance(_first(c.get("season")), int):
+                own["season"] = _first(c.get("season"))
+            own["year"] = own["year"] or (c.get("year") if isinstance(c.get("year"), int) else None)
+    own["season"] = own["season"] or 1
+    return own if own["title"] else None
+
+
+def series_key(title: str) -> str:
+    """The same series under slightly different spellings: "Breaking.Bad" = "Breaking Bad" = "breaking bad"."""
+    return re.sub(r"[^0-9a-zа-яё]+", " ", (title or "").lower()).strip()
+
+
 def _norm(s: str) -> str:
     return re.sub(r"[^a-z0-9]+", " ", (s or "").lower()).strip()
+
+
+def _close_title(found: str, wanted: str) -> bool:
+    """The same title, or one inside the other with little else around it ("The Office" / "The Office (US)"),
+    not a short name lost inside a long unrelated one."""
+    a, b = _norm(found), _norm(wanted)
+    if not a or not b:
+        return False
+    return a == b or ((a in b or b in a) and min(len(a), len(b)) / max(len(a), len(b)) >= 0.6)
 
 
 SOURCE_CLASSES = {
@@ -587,7 +657,7 @@ def lookup_imdb(info: dict) -> dict | None:
                 s += 3
             if _norm(d.get("l", "")) == _norm(title):
                 s += 5
-            elif _norm(title) in _norm(d.get("l", "")):
+            elif _close_title(d.get("l", ""), title):
                 s += 2
             if year and d.get("y"):
                 dy = abs(int(d["y"]) - int(year))
@@ -608,14 +678,19 @@ def lookup_imdb(info: dict) -> dict | None:
             y = re.match(r"(\d{4})", str(m.get("releaseInfo", "")))
             if year and y and abs(int(y.group(1)) - int(year)) > 1:
                 continue
+            if not _close_title(m.get("name", ""), title):  # the catalogue answers every search with something
+                continue
             if m.get("imdb_id", "").startswith("tt"):
                 return {"imdb": m["imdb_id"], "title": m.get("name"), "year": int(y.group(1)) if y else None,
                         "type": kind}
     except Exception as e:  # noqa: BLE001
         log.info("Cinemeta lookup failed: %s", e)
-    if not best and not re.search(r"[^\x00-ɏ]", title):
-        best = wikidata_lookup(title, year, want_series)
-    return best
+    # (a weak IMDb candidate is no answer: "Test Show" isn't "The Greatest Showman")
+    if not re.search(r"[^\x00-ɏ]", title):
+        hit = wikidata_lookup(title, year, want_series)
+        if hit and _close_title(hit.get("title", ""), title):
+            return hit
+    return None
 
 
 # ------------------------------------------------------------------ YIFY
@@ -687,10 +762,21 @@ def subliminal_search(path: Path, name: str, langs: list[str], creds: dict | Non
     except Exception as e:  # noqa: BLE001
         log.info("subliminal could not parse %s: %s", name, e)
         return []
+    def set_id(key: str, value):  # subliminal 2.8 keeps ids in video.external_ids, older ones as attributes
+        if not value:
+            return
+        ids = getattr(video, "external_ids", None)
+        if isinstance(ids, dict):
+            ids[key] = value
+        else:
+            setattr(video, key, value)
     if ident and ident.get("title") and isinstance(video, subliminal.Movie):
         video.title = ident["title"]  # search with the real title ("Incendies", not "Пожары")
         video.year = ident.get("year") or video.year
-        video.imdb_id = ident.get("imdb") or video.imdb_id
+        set_id("imdb_id", ident.get("imdb"))
+    if ident and ident.get("title") and ident.get("type") == "series" and isinstance(video, subliminal.Episode):
+        video.series = ident["title"]  # the series' real name ("Черная весна" files: "Black Spring")
+        set_id("series_imdb_id", ident.get("imdb"))
     is_episode = isinstance(video, subliminal.Episode)
     providers = ["podnapisi"]
     if is_episode:

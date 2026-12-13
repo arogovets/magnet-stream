@@ -6,6 +6,7 @@ Data: ../data next to the app folder (override with MOVIENIGHT_DATA).
 """
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import logging
@@ -32,7 +33,7 @@ import subs  # noqa: E402
 import sync  # noqa: E402
 import langid  # noqa: E402
 
-VERSION = "1.5.1"
+VERSION = "1.6.0"
 ROOT = Path(os.environ.get("MOVIENIGHT_ROOT") or APP_DIR.parent)
 DATA = Path(os.environ.get("MOVIENIGHT_DATA") or ROOT / "data")
 TOOLS_DIR = Path(os.environ.get("MOVIENIGHT_TOOLS") or ROOT / "tools")
@@ -161,11 +162,12 @@ class LiveFile:
             if ranges_covers(self.ranges, a, b):
                 return True
             self.waiting[key] = (a, t0)
-            if self.on_wait:
-                try:
-                    self.on_wait(a)
-                except Exception:  # noqa: BLE001
-                    log.exception("on_wait")
+        if self.on_wait:  # (outside the lock: the torrent engine takes its own lock and may call add())
+            try:
+                self.on_wait(a)
+            except Exception:  # noqa: BLE001
+                log.exception("on_wait")
+        with self.cond:
             try:
                 while not ranges_covers(self.ranges, a, b):
                     if self.closed or (gone and gone()) or time.time() - t0 > max_wait:
@@ -334,6 +336,7 @@ class Store:
         self.lock = threading.RLock()
         self.movies: dict[str, dict] = {}
         self.current: str | None = None
+        self.current_at = 0.0     # when the current movie was last chosen (or arrived)
         for d in sorted(MOVIES.iterdir()) if MOVIES.exists() else []:
             mf = d / "meta.json"
             if mf.exists():
@@ -374,16 +377,17 @@ class Store:
             m["updated_at"] = time.time()
             self.save(mid)
 
-    def add(self, m: dict):
+    def add(self, m: dict, make_current: bool = True):
         with self.lock:
             self.movies[m["id"]] = m
-            if not m.get("hidden"):
+            if not m.get("hidden") and make_current:
                 self.set_current(m["id"])
             self.save(m["id"])
 
     def set_current(self, mid: str):
         with self.lock:
             self.current = mid
+            self.current_at = time.time()
             write_json_atomic(DATA / "state.json", {"current": mid})
 
     def delete(self, mid: str):
@@ -624,7 +628,7 @@ class Processor:
         if not (m.get("plan") or {}).get("multi_audio") or m.get("original_langs") is not None:
             return
         try:
-            ident = m.get("ident") or subs.lookup_imdb(subs.parse_release(m["name"]))
+            ident = m.get("ident") or subs.lookup_imdb(subs.parse_release(search_name(m)))
             if ident and not m.get("ident"):
                 STORE.update(self.mid, ident=ident)
             langs = subs.original_languages(ident["imdb"]) if ident and ident.get("imdb") else []
@@ -651,7 +655,7 @@ class Processor:
             found = []
             if search:
                 status("Looking for subtitles…")
-                found = subs.find_subtitles(STORE.dir(mid) / m["file"], m["name"], m["summary"], TOOLS, sdir,
+                found = subs.find_subtitles(STORE.dir(mid) / m["file"], search_name(m), m["summary"], TOOLS, sdir,
                                             CONFIG, status, live=live)
                 self.save_tracks(found, final=not live)
             if live:
@@ -670,7 +674,7 @@ class Processor:
                     return
                 if search:
                     status("Checking the whole film for subtitles now that all of it has arrived…")
-                    again = subs.find_subtitles(STORE.dir(mid) / m["file"], m["name"], m["summary"], TOOLS, sdir,
+                    again = subs.find_subtitles(STORE.dir(mid) / m["file"], search_name(m), m["summary"], TOOLS, sdir,
                                                 CONFIG, status)
                     self.save_tracks(again if (again or not found) else found, final=True)
             sync_tracks(mid, final=True)
@@ -748,14 +752,15 @@ def live_status(mid: str) -> dict | None:
     if not m.get("live"):
         return None
     if m.get("source") == "torrent":
-        st = ENGINE.status(mid) if ENGINE else None
+        st = ENGINE.item_status(mid) if ENGINE else None
         lf = LIVE.get(mid)
         if not st or not lf:
             return None
         have = lf.snapshot()
         return {"size": lf.size, "received": ranges_total(have), "prefix": ranges_prefix(have), "speed": st.get("down", 0),
                 "active": bool(st.get("peers")) and st.get("state") == "downloading", "waiting": lf.wanted() is not None,
-                "source": "torrent", "peers": st.get("peers", 0), "seeds": st.get("seeds", 0)}
+                "source": "torrent", "peers": st.get("peers", 0), "seeds": st.get("seeds", 0),
+                "queued": not st.get("wanted")}
     return UPLOADS_MGR.status(mid)
 
 
@@ -908,11 +913,8 @@ def public_movie(m: dict | None) -> dict | None:
         tracks.append({k: t.get(k) for k in ("id", "lang", "label", "source", "default", "synced", "cues", "forced")}
                       | {"url": f"/media/{mid}/subs/{t['id']}.vtt" + (f"?v={t['rev']}" if t.get("rev") else "")})
     ident = m.get("ident") or {}
-    rel = subs.parse_release(m["name"])
-    title = ident.get("title") or rel.get("title") or m["name"]
-    local = rel.get("title")
-    if local and ident.get("title") and re.search(r"[^\x00-ɏ]", local) and local != ident["title"]:
-        title = f"{local} · {ident['title']}"  # e.g. "Пожары · Incendies": the name you know and the real one
+    title, year = display_title(m)
+    ser = series_of(m)
     audio, audio_default = [], 0
     plan = m.get("plan") or {}
     if plan.get("multi_audio"):
@@ -937,7 +939,8 @@ def public_movie(m: dict | None) -> dict | None:
                           "guessed": bool(a.get("guessed"))})
     return {
         "id": mid, "name": m["name"], "size": m.get("size"), "uploaded_at": m.get("uploaded_at"),
-        "title": title, "year": ident.get("year") or rel.get("year"),
+        "title": title, "year": year, "series": ser and series_info(ser),
+        "next": next_episode(m, ser) if ser else None, "queued": m.get("state") == "queued", "pack": m.get("pack"),
         "imdb": ident.get("imdb"), "duration": m.get("duration") or 0, "state": m.get("state"),
         "error": m.get("error"), "playback": pb,
         "subtitles": {"state": st.get("state", "pending"), "message": st.get("message", ""), "tracks": tracks},
@@ -1188,56 +1191,208 @@ UPLOADS_MGR = Uploads()
 
 class TorrentHooks:
     """Connects the torrent engine to Movie Night: a torrent's video file becomes a movie that is
-    'still arriving', exactly like a phone upload, so playback, conversion and subtitles work the same."""
+    'still arriving', exactly like a phone upload, so playback, conversion and subtitles work the same.
+    A season pack becomes one movie per episode; an episode nobody picked yet waits ("queued"),
+    unfetched, until someone does (or it is next after the one being watched)."""
 
-    def on_metadata(self, job, have: list):
-        uid = job.uid
-        rel = f"torrent/{job.rel}"
-        name = Path(job.rel).name
-        with LIVE_LOCK:
-            lf = LIVE.get(uid)
-            if lf is None or lf.closed:
-                lf = LiveFile(uid, job.path, job.size, have, name)
-                LIVE[uid] = lf
-            lf.on_wait = lambda offset, _uid=uid: ENGINE.prioritize(_uid, offset)
-        m = STORE.movies.get(uid)
-        if not m:
-            STORE.add({"id": uid, "name": name, "file": rel, "size": job.size, "uploaded_at": time.time(),
-                       "state": "processing", "live": True, "source": "torrent", "magnet": job.magnet,
-                       "playback": {}, "subtitles": {}, "prefs": {}})
-        elif m.get("state") == "error":
-            STORE.update(uid, state="processing", error=None)
-        if ranges_covers(have, 0, job.size):
-            finish_torrent(uid)
-        Processor.start(uid)
+    def pick_files(self, job, files):
+        """Which video files to offer: every episode of a season pack, in order; else the film."""
+        if job.uid in STORE.movies:  # added before episodes were understood: keep it as it was
+            rel = (STORE.movies[job.uid].get("file") or "")[len("torrent/"):]
+            for i, r, _ in files:
+                if r == rel:
+                    return [(i, subs.episode_of(r, job.name) or {})]
+        big = max(size for _, _, size in files)
+        eps = {}
+        for i, rel, size in files:
+            if size < big * 0.3 and re.search(r"(?i)(^|[\\/._ -])(sample|trailer|featurettes?|extras?|bonus)([\\/._ -]|$)", rel):
+                continue
+            info = subs.episode_of(rel, job.name)
+            if info:
+                key = (subs.series_key(info["title"]), info["season"], info["episode"])
+                if key not in eps or size > eps[key][2]:
+                    eps[key] = (i, info, size)
+        if len(eps) >= 2:
+            return [(i, info) for i, info, _ in sorted(eps.values(), key=lambda e: (
+                subs.series_key(e[1]["title"]), e[1]["season"], e[1]["episode"]))]
+        i, rel, _ = max(files, key=lambda f: f[2])
+        return [(i, subs.episode_of(rel, job.name) or {})]
 
-    def on_pieces(self, job, a: int, b: int):
-        lf = LIVE.get(job.uid)
+    def on_metadata(self, job, items):
+        pack = len(items) > 1
+        for it in items:
+            mid = it.mid
+            name = Path(it.rel).name
+            m = STORE.movies.get(mid)
+            if m and not m.get("live") and m.get("state") != "error":
+                ENGINE.mark_complete(mid)  # all here already (libtorrent's saved state can be a little older)
+                continue
+            with LIVE_LOCK:
+                lf = LIVE.get(mid)
+                if lf is None or lf.closed:
+                    lf = LiveFile(mid, it.path, it.size, [], name)  # its bytes come with on_ready / on_pieces
+                    LIVE[mid] = lf
+                lf.on_wait = lambda offset, _mid=mid: ENGINE.prioritize(_mid, offset)
+            m = STORE.movies.get(mid)
+            if not m:
+                watching = mid == job.focus
+                STORE.dir(mid).mkdir(parents=True, exist_ok=True)
+                STORE.add({"id": mid, "name": name, "size": it.size, "uploaded_at": time.time(),
+                           # a film sits in its own folder; an episode's file stays in the pack's folder
+                           "file": f"torrent/{it.rel}" if mid == job.uid else f"../{job.uid}/torrent/{it.rel}",
+                           "state": "processing" if watching else "queued", "live": True, "source": "torrent",
+                           "magnet": job.magnet, "torrent_name": job.name, "pack": job.uid if pack else None,
+                           "series": it.info or {}, "playback": {}, "subtitles": {}, "prefs": {}},
+                          make_current=watching)
+            elif m.get("state") == "error":
+                STORE.update(mid, state="processing", error=None)
+            if it.done:
+                finish_torrent(mid)
+            elif (STORE.movies.get(mid) or {}).get("state") != "queued":
+                Processor.start(mid)
+
+    def on_ready(self, job, it, have: list):
+        lf = LIVE.get(it.mid)
+        if lf:
+            for a, b in have:
+                lf.add(a, b)
+            if ranges_covers(lf.snapshot(), 0, lf.size):
+                finish_torrent(it.mid)
+
+    def on_pieces(self, job, it, a: int, b: int):
+        lf = LIVE.get(it.mid)
         if lf:
             lf.add(a, b)
             AWAKE.touch()
             if ranges_covers(lf.snapshot(), 0, lf.size):
-                finish_torrent(job.uid)
+                finish_torrent(it.mid)
 
-    def on_done(self, job):
-        finish_torrent(job.uid)
+    def on_item_done(self, job, it):
+        finish_torrent(it.mid)
 
     def on_error(self, job, message: str):
         log.warning("torrent %s: %s", job.uid, message)
-        if job.uid in STORE.movies:
-            STORE.update(job.uid, state="error", error=message)
+        for mid in dict.fromkeys([job.uid] + [it.mid for it in job.items]):
+            if (STORE.movies.get(mid) or {}).get("live"):
+                STORE.update(mid, state="error", error=message)
 
 
-def finish_torrent(uid: str):
+def finish_torrent(mid: str):
     with LIVE_LOCK:
-        lf = LIVE.pop(uid, None)
-    m = STORE.movies.get(uid)
+        lf = LIVE.pop(mid, None)
+    m = STORE.movies.get(mid)
     if lf:
         lf.finish(lf.path)
     if m and m.get("live"):
-        STORE.update(uid, live=False, received_at=time.time())
+        STORE.update(mid, live=False, received_at=time.time())
         log.info("torrent finished: %s", m.get("name"))
-        Processor.start(uid)
+        if m.get("state") != "queued":  # an episode nobody picked yet is prepared when someone does
+            Processor.start(mid)
+
+
+def start_watching(mid: str):
+    """The TV picked this movie or episode: an episode that was waiting is fetched and prepared now
+    (and the one after it starts downloading in the background)."""
+    m = STORE.movies.get(mid) or {}
+    if m.get("source") == "torrent" and m.get("live") and ENGINE:
+        ENGINE.focus(mid)
+    if m.get("state") == "queued":
+        STORE.update(mid, state="processing")
+        Processor.start(mid)
+
+
+# ----------------------------------------------------------------- series
+
+def ep_label(ser: dict) -> str:
+    eps = ser.get("episodes") or [ser["episode"]]
+    return f"S{ser['season']:02d}E{eps[0]:02d}" + (f"-E{eps[-1]:02d}" if len(eps) > 1 else "")
+
+
+def series_info(ser: dict) -> dict:
+    """What the TV shows about an episode: "S01E02", and the key that groups a series' episodes."""
+    return dict(ser, label=ep_label(ser), key=subs.series_key(ser["title"]))
+
+
+def series_of(m: dict) -> dict | None:
+    """Series, season and episode of a movie record, worked out once from its name (None: a film)."""
+    ser = m.get("series")
+    if ser is None:
+        ser = subs.episode_of(m.get("name") or "", m.get("torrent_name") or "") or {}
+        m["series"] = ser
+        if m.get("id") in STORE.movies:
+            STORE.update(m["id"], series=ser)
+    return ser or None
+
+
+@functools.lru_cache(maxsize=4096)
+def _parsed(name: str) -> dict:
+    return subs.parse_release(name)
+
+
+def display_title(m: dict) -> tuple[str, int | None]:
+    """("Пожары · Incendies", 2010): the name you know and the real one. Episodes: the series' name."""
+    ident = m.get("ident") or {}
+    ser = series_of(m)
+    rel = _parsed(m.get("name") or "")
+    local = ser["title"] if ser else rel.get("title")
+    real = ident.get("title")
+    # every episode of a series shows the same name: the one in the file names (plus the real one when that
+    # name is in another alphabet), so the TV's list doesn't change as episodes get looked up one by one
+    title = (local or real if ser else real or local) or m.get("name") or ""
+    if local and real and re.search(r"[^\x00-ɏ]", local) and local != real:
+        title = f"{local} · {real}"
+    return title, ident.get("year") or (ser or {}).get("year") or rel.get("year")
+
+
+def search_name(m: dict) -> str:
+    """The name subtitle sites know this file by: an episode called just "05.mkv" inside a season pack is
+    searched as "Severance S02E05 05.mkv"."""
+    name = m.get("name") or ""
+    ser = series_of(m)
+    if not ser:
+        return name
+    own = subs.episode_of(name)
+    if own and subs.series_key(own["title"]) == subs.series_key(ser["title"]) and own["episode"] == ser["episode"]:
+        return name
+    return f"{ser['title']} S{ser['season']:02d}E{ser['episode']:02d} {name}"
+
+
+def is_ready(m: dict) -> bool:
+    pb = m.get("playback") or {}
+    return bool(pb.get("ready") or pb.get("done") or pb.get("mode") == "direct")
+
+
+def next_episode(m: dict, ser: dict) -> dict | None:
+    """The episode after this one (same series, any source: a season pack or files from the phone)."""
+    key, here = subs.series_key(ser["title"]), (ser["season"], (ser.get("episodes") or [ser["episode"]])[-1])
+    best = None
+    for o in list(STORE.movies.values()):
+        if o["id"] == m["id"] or o.get("hidden"):
+            continue
+        s2 = series_of(o)
+        if not s2 or subs.series_key(s2["title"]) != key:
+            continue
+        pos = (s2["season"], s2["episode"])
+        if pos > here and (best is None or pos < best[0]):
+            best = (pos, o, s2)
+    if not best:
+        return None
+    _, o, s2 = best
+    return {"id": o["id"], "label": ep_label(s2), "episode_title": s2.get("episode_title"), "ready": is_ready(o),
+            "queued": o.get("state") == "queued"}
+
+
+def library_entry(m: dict) -> dict:
+    """What the TV's lists need about a movie or an episode (the full details: /api/movie/<id>)."""
+    prefs = m.get("prefs") or {}
+    ser = series_of(m)
+    title, year = display_title(m)
+    lf = LIVE.get(m["id"]) if m.get("live") else None
+    return {"id": m["id"], "title": title, "year": year, "series": ser and series_info(ser),
+            "state": m.get("state"), "queued": m.get("state") == "queued", "live": bool(m.get("live")),
+            "ready": is_ready(m), "finished": bool(prefs.get("finished")), "position": float(prefs.get("position") or 0),
+            "duration": float(m.get("duration") or 0), "uploaded_at": m.get("uploaded_at", 0),
+            "received": (ranges_total(lf.snapshot()) / lf.size) if lf and lf.size else None}
 
 
 def start_torrents():
@@ -1461,7 +1616,17 @@ class Handler(BaseHTTPRequestHandler):
                 st = ENGINE.status(m.group(1)) if ENGINE else None
                 if not st:
                     raise HTTPError(404, "no such torrent")
-                return self.send_json(st | {"movie_ready": m.group(1) in STORE.movies})
+                series = None
+                for it in st.get("items") or []:
+                    rec = STORE.movies.get(it["mid"]) or {}
+                    ser = (series_of(rec) if rec else None) or it.get("info") or None
+                    series = series or (ser and display_title(rec)[0] if rec else ser and ser["title"])
+                    it.update(label=ep_label(ser) if ser else Path(it["rel"]).name,
+                              episode_title=(ser or {}).get("episode_title"), state=rec.get("state"),
+                              ready=is_ready(rec), finished=bool((rec.get("prefs") or {}).get("finished")))
+                    it.pop("info", None)
+                return self.send_json(st | {"movie_ready": m.group(1) in STORE.movies or bool(st.get("items")),
+                                            "series": series})
             raise HTTPError(404, "not found")
 
         if method == "POST" and path == "/api/selftest/run":
@@ -1513,14 +1678,22 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json({"ok": True})
             if action == "select":
                 STORE.set_current(mid)
-                return self.send_json({"ok": True})
+                start_watching(mid)
+                return self.send_json({"ok": True, "current_at": STORE.current_at})
             if action == "delete":
                 p = Processor.running.get(mid)
                 if p and p.job:
                     p.job.cancel()
                 UPLOADS_MGR.discard(mid)
                 if ENGINE:
-                    ENGINE.remove(mid, delete_files=True)
+                    if (STORE.movies.get(mid) or {}).get("pack"):
+                        ENGINE.drop(mid)  # one episode: the rest of the season pack stays
+                    else:
+                        ENGINE.remove(mid, delete_files=True)
+                with LIVE_LOCK:
+                    lf = LIVE.pop(mid, None)
+                if lf:
+                    lf.close()
                 STORE.delete(mid)
                 return self.send_json({"ok": True})
             if action == "retry-subs":
@@ -1695,12 +1868,13 @@ def server_info() -> dict:
 
 
 def state_payload(include_hidden=False) -> dict:
-    movies = [public_movie(m) for m in sorted(STORE.movies.values(), key=lambda m: -m.get("uploaded_at", 0))
+    movies = [library_entry(m) for m in sorted(list(STORE.movies.values()), key=lambda m: -m.get("uploaded_at", 0))
               if include_hidden or not m.get("hidden")]
     cur = STORE.current_movie()
     torrents = [ENGINE.status(u) for u, j in list(ENGINE.jobs.items()) if j.state in ("metadata", "error")] if ENGINE else []
     return {"server": {"version": VERSION, "time": time.time(), "pid": os.getpid()}, "uploads": UPLOADS_MGR.public(),
             "paused": UPLOADS_MGR.paused(), "torrents": [t for t in torrents if t], "current": public_movie(cur),
+            "current_at": STORE.current_at,
             "movies": movies}
 
 
@@ -1781,7 +1955,7 @@ def resume_unfinished():
     for mid, m in list(STORE.movies.items()):
         pb = m.get("playback") or {}
         st = (m.get("subtitles") or {}).get("state")
-        if m.get("state") == "error":
+        if m.get("state") in ("error", "queued"):
             continue
         if not pb.get("done") or st not in ("done", "none"):
             log.info("resuming work on %s", m.get("name"))
