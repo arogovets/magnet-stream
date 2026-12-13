@@ -33,7 +33,7 @@ import subs  # noqa: E402
 import sync  # noqa: E402
 import langid  # noqa: E402
 
-VERSION = "1.6.0"
+VERSION = "1.6.1"
 ROOT = Path(os.environ.get("MOVIENIGHT_ROOT") or APP_DIR.parent)
 DATA = Path(os.environ.get("MOVIENIGHT_DATA") or ROOT / "data")
 TOOLS_DIR = Path(os.environ.get("MOVIENIGHT_TOOLS") or ROOT / "tools")
@@ -1479,7 +1479,9 @@ class Handler(BaseHTTPRequestHandler):
     def read_body(self, limit=1_000_000) -> bytes:
         n = int(self.headers.get("Content-Length") or 0)
         if n > limit:
+            self.close_connection = True  # (the body stays unread: this connection can't be used again)
             raise HTTPError(413, "too large")
+        self.body_done = True
         return self.rfile.read(n) if n else b""
 
     def json_body(self) -> dict:
@@ -1558,6 +1560,7 @@ class Handler(BaseHTTPRequestHandler):
         url = urllib.parse.urlsplit(self.path)
         path = urllib.parse.unquote(url.path)
         query = dict(urllib.parse.parse_qsl(url.query))
+        self.body_done = False
         try:
             self.route(method, path, query)
         except HTTPError as e:
@@ -1576,6 +1579,24 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json({"error": str(e)}, 500)
             except OSError:
                 pass
+        finally:
+            self.finish_body()
+
+    def finish_body(self):
+        """A request body the route didn't read would be taken for the start of the next request on this
+        connection: the "{}" of a POST /select made the TV's next poll arrive as "{}GET /api/state" (501).
+        Read it, or close the connection when it's big."""
+        n = int(self.headers.get("Content-Length") or 0)
+        if n <= 0 or self.body_done or self.close_connection:
+            return
+        if n > 1_000_000:
+            self.close_connection = True
+            return
+        try:
+            self.rfile.read(n)
+            self.body_done = True
+        except OSError:
+            self.close_connection = True
 
     def route(self, method, path, q):
         if method in ("GET", "HEAD"):
@@ -1656,6 +1677,7 @@ class Handler(BaseHTTPRequestHandler):
             off = int(q.get("offset", "-1"))
             try:
                 res = UPLOADS_MGR.write(m.group(1), off, self.rfile, length)
+                self.body_done = True
             except HTTPError:
                 # The body wasn't read: close the connection so the retry starts clean.
                 self.close_connection = True
