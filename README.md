@@ -1,43 +1,68 @@
-# magnet-stream
+# magnet-stream · Mac mini edition
 
-**Movie Night**: watch a film on the TV from a magnet link or a file on your phone, with subtitles
-timed line by line to the film's own audio.
+**Movie Night** on a Mac mini: paste a magnet link on your phone, watch the film in the TV's web browser
+a few minutes later, with **English or Russian subtitles, or none**, timed line by line to the film's own
+audio.
 
-- **Phone page** (`http://<computer>:8765/`): paste a magnet link (the computer downloads the torrent
-  itself, in order, so playback starts after a few minutes) or send a video file from the phone.
-- **TV page** (`http://<computer>:8765/tv`, any TV web browser, e.g. Samsung): plays the film while it
-  is still arriving, lets you pick the audio track and the subtitles, remembers where you stopped.
-- **Subtitles: Indonesian only** (no Malay). Searched on YIFY Subtitles and Podnapisi, then every line is
-  timed to this file's audio by speech detection: while the film arrives (first 3, 10, 25 minutes, …)
-  and over the whole film at the end.
-- **Audio tracks**: starts with the film's original language (or English). Tracks without a language tag
-  are identified by listening (Whisper tiny) and by the release name ("Dub + Original").
-- Converts what the TV can't play (HEVC, AC3/DTS, MKV/AVI) to H.264/AAC on the fly; plays the rest as is.
+## Install (one command)
+
+Open Terminal on the Mac mini and run:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/arogovets/magnet-stream/mac-mini/install-mac.sh | bash
+```
+
+It puts everything in `~/Movies/MovieNight` (the app, a private Python 3.12, ffmpeg, your films), installs
+a **launchd service** that starts when you log in and restarts the app if it ever stops, runs a self-test,
+and prints two addresses:
+
+- **phone**: `http://<mac-mini>:8765/`: paste a magnet link (or send a video file)
+- **TV**: `http://<mac-mini>:8765/tv`: open it once in the TV's web browser and bookmark it
+
+No admin password is needed, except once if the macOS firewall is on (so the TV can connect).
+Run the same command again to **update**; films and settings stay.
+Remove the service: `bash ~/Movies/MovieNight/install-mac.sh --uninstall`.
+
+Needs **macOS 14 or newer on Apple Silicon** (13 on Intel) for magnet links; everything else also works on
+older versions.
+
+For a Mac mini without a screen:
+- **Don't let it sleep**: System Settings > Energy > *Prevent automatic sleeping when the display is off*
+  (Movie Night keeps it awake while a film plays or downloads, but the TV can't wake it up).
+- **After a restart** the service starts when you log in: turn on automatic login
+  (System Settings > Users & Groups), or log in once after each restart.
+
+## Subtitles: English, Russian or off
+
+- English and Russian subtitles are taken from the file itself or found online (YIFY Subtitles, Podnapisi;
+  OpenSubtitles too with an account in `config.json`), matched to the release name.
+- Every line is then timed to the film's audio by speech detection: while the film is still arriving
+  (first 3, 10, 25 minutes…) and over the whole film at the end.
+- On the TV, the **Subtitles** button switches **English → Russian → Off** (with a second version of a
+  language if one was found). The choice is remembered: the next film starts the same way (with the
+  other language if the chosen one isn't found). The very first film starts with English.
+- Settings in `~/Movies/MovieNight/config.json`: `"subtitle_languages": ["en", "ru"]` and
+  `"subtitle_default": "en"`, `"ru"` or `"off"`.
+
+## Also
+
+- Plays the film while it downloads (sequential download, jumps ahead when you seek).
+- Audio: starts with the film's original language (or English); the Audio button switches tracks.
+  Tracks without a language tag are recognised by listening (Whisper tiny) and by the release name.
+- Converts what the TV can't play (HEVC, AC3/DTS, MKV/AVI) to H.264/AAC on the fly.
 
 ## Branches
 
 | Branch | Subtitles | Install |
 | --- | --- | --- |
-| `main` (this one) | Indonesian | Linux (systemd user service) |
-| [`mac-mini`](../../tree/mac-mini) | English or Russian, or off | one command on a Mac mini (launchd service) |
-
-## Install on Linux
-
-```bash
-git clone https://github.com/arogovets/magnet-stream.git ~/Videos/MovieNight
-bash ~/Videos/MovieNight/install.sh
-```
-
-No root needed: it installs ffmpeg (Homebrew or a static build) and a private Python 3.12 (uv) into that
-folder, adds a user service that starts at login and restarts after a crash, runs a self-test and prints
-the phone and TV addresses. Run `install.sh` again after `git pull` to update; films and settings stay.
-
-`scripts/build-installer.sh` makes `dist/install.sh`, a single file with the app inside, for computers
-without git.
+| [`main`](../../tree/main) | Indonesian | Linux (systemd user service) |
+| `mac-mini` (this one) | English or Russian, or off | macOS: `install-mac.sh` (launchd). `install.sh` still works on Linux. |
 
 ## Layout
 
 ```
+install-mac.sh     one-command Mac installer (launchd service)
+install.sh         Linux installer (systemd user service)
 app/server.py      web server: phone + TV pages, API, conversion, subtitle timing
 app/torrent.py     magnet links with libtorrent (sequential download, seek-aware piece deadlines)
 app/subs.py        subtitle search (YIFY, subliminal), title lookup (IMDb, Wikidata)
@@ -49,3 +74,5 @@ app/static/        phone page, TV page, hls.js
 ```
 
 Third-party: `app/static/hls.min.js` is [hls.js](https://github.com/video-dev/hls.js) 1.7.5, Apache License 2.0.
+ffmpeg for macOS comes from Homebrew when installed, otherwise from the static builds at
+[ffmpeg.martin-riedl.de](https://ffmpeg.martin-riedl.de) (checksum-verified).

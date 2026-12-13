@@ -587,9 +587,8 @@ h1 { font-size: 7vh; margin: 2.5vh 0 1vh 0; font-weight: 700; line-height: 1.1; 
   function shortLabel(t) { var l = t.label || t.lang; return l.length > 48 ? l.substring(0, 46) + "…" : l; }
   function subsLine(sub) {
     if (!sub || !sub.state || sub.state === "pending") return '<div class="sub small">Subtitles: waiting to start the search…</div>';
-    if (sub.state === "searching") return '<div class="sub small"><span class="spin-dot">&#8635;</span> ' + esc(sub.message || "Looking for Indonesian subtitles…") + "</div>";
-    var has = false, tr = sub.tracks || [];
-    for (var i = 0; i < tr.length; i++) if (tr[i].lang === "id") has = true;
+    if (sub.state === "searching") return '<div class="sub small"><span class="spin-dot">&#8635;</span> ' + esc(sub.message || "Looking for subtitles…") + "</div>";
+    var has = (sub.tracks || []).length > 0;
     return '<div class="sub small ' + (has ? "check" : "warn") + '">' + (has ? "&#10003; " : "") + esc(sub.message || "") + "</div>";
   }
   function uploadLine(u) {
@@ -792,15 +791,19 @@ h1 { font-size: 7vh; margin: 2.5vh 0 1vh 0; font-weight: 700; line-height: 1.1; 
 
   // ------------------------------------------------------------ subtitles
   function applySubStyle() { subsEl.style.fontSize = (4.6 * SIZES[S.sizeIdx]) + "vh"; $("b-size").innerHTML = "Text: " + SIZE_NAMES[S.sizeIdx]; }
+  var LANG_NAMES = { en: "English", ru: "Russian", id: "Indonesian" };
+  function langName(t) { return LANG_NAMES[t.lang] || t.label.split(" · ")[0]; }
   function updateSubsButton() {
     var t = currentTrack();
-    $("b-subs").innerHTML = "Subtitles: " + esc(t ? (t.lang === "id" ? "Indonesian" : (t.label.split(" · ")[0])) : "Off");
+    $("b-subs").innerHTML = "Subtitles: " + esc(t ? langName(t) : "Off");
     $("delay-label").innerHTML = "Sync " + (S.delay > 0 ? "+" : "") + S.delay.toFixed(2) + "s";
   }
   function cycleSubs(silent) {
     var tr = (S.movie && S.movie.subtitles.tracks) || [];
-    var ids = [];
-    for (var i = 0; i < tr.length; i++) ids.push(tr[i].id);
+    var ids = [], have = {}, i;
+    for (i = 0; i < tr.length; i++) have[tr[i].id] = true;
+    // English, Russian, off: a track timed to this film's audio stands in for its original timing
+    for (i = 0; i < tr.length; i++) if (!have[tr[i].id + "s"]) ids.push(tr[i].id);
     ids.push("off");
     var cur = S.trackId || "off", idx = ids.indexOf(cur);
     var next = ids[(idx + 1) % ids.length];
@@ -837,7 +840,7 @@ h1 { font-size: 7vh; margin: 2.5vh 0 1vh 0; font-weight: 700; line-height: 1.1; 
     if (!t) return;
     // Native <track> (WebVTT). Shown only when the TV's own renderer is chosen.
     var el = document.createElement("track");
-    el.kind = "subtitles"; el.label = t.label; el.srclang = t.lang || "id"; el.src = t.url; el["default"] = S.renderer === "native";
+    el.kind = "subtitles"; el.label = t.label; el.srclang = t.lang || "en"; el.src = t.url; el["default"] = S.renderer === "native";
     video.appendChild(el);
     setTimeout(function () {
       try {

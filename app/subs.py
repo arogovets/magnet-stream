@@ -1,12 +1,14 @@
-"""Find Indonesian subtitles for a movie and turn them into WebVTT.
+"""Find subtitles for a movie in the wanted languages and turn them into WebVTT.
 
-Order of preference:
-  1. A text subtitle track inside the file that is (or reads like) Indonesian.
+The languages come from config.json: "subtitle_languages" (default English and Russian). The TV
+starts with "subtitle_default": the language picked last on the TV (English, Russian) or "off".
+
+Order of preference, for each language:
+  1. A text subtitle track inside the file in that language.
   2. Online, matched to the exact release name: YIFY Subtitles (movies, keyless),
      Podnapisi / Addic7ed / Gestdown / TVsubtitles via subliminal, and
      OpenSubtitles.com when an account is set in config.json.
-Only Indonesian is offered (no Malay, no English). Timing every line to this file's
-audio is done afterwards by sync.py (see server.sync_tracks).
+Timing every line to this file's audio is done afterwards by sync.py (see server.sync_tracks).
 """
 from __future__ import annotations
 
@@ -279,7 +281,24 @@ for with was he she they get know just can all there so no yes here right go com
 gonna got one okay well look let's""".split())
 
 
+RU_WORDS = set("""и в не на я что он с это как а то все всё она так его но да ты к у же вы за бы по только
+её мне было вот от меня ещё еще нет о из ему теперь когда ну если уже или ни быть был него до вас там потом
+себя ничего ей может они тут где есть надо для мы тебя их чем была сам без чего раз тоже себе будет тогда
+кто этот того потому этого какой здесь этом мой чтобы сейчас были куда зачем всех никогда можно хорошо
+спасибо пожалуйста привет давай знаю тебе почему просто очень""".split())
+
+
 def detect_language(cues) -> tuple[str, float]:
+    text = " ".join(re.sub(r"<[^>]+>", "", t) for _, _, t in cues[:600]).lower()
+    cyr = re.findall(r"[а-яёіїєґў]+", text)
+    if len(cyr) >= 30 and len(cyr) > len(re.findall(r"[a-z']+", text)):
+        # Cyrillic: Russian has ы and э; Ukrainian / Belarusian have і ї є ґ ў; Bulgarian and Serbian have none
+        ru_hits = sum(w in RU_WORDS for w in cyr) / len(cyr)
+        ru_letters = sum(w.count("ы") + w.count("э") for w in cyr)
+        other_letters = sum(sum(w.count(c) for c in "іїєґў") for w in cyr)
+        if ru_hits > 0.12 and ru_letters > other_letters:
+            return "ru", ru_hits
+        return "other", 0.0
     words = []
     for _, _, t in cues[:600]:
         words += re.findall(r"[a-zA-Z']+", re.sub(r"<[^>]+>", "", t).lower())
@@ -298,10 +317,33 @@ def detect_language(cues) -> tuple[str, float]:
     return "other", 0.0
 
 
-LANG_NAMES = {"id": "Indonesian", "ms": "Malay", "en": "English"}
+LANG_NAMES = {"id": "Indonesian", "ms": "Malay", "en": "English", "ru": "Russian"}
 ID_TAGS = {"ind", "id", "in", "indonesian", "indonesia", "bahasa"}
 MS_TAGS = {"may", "msa", "ms", "malay", "zsm"}
 EN_TAGS = {"eng", "en", "english"}
+RU_TAGS = {"rus", "ru", "russian", "рус", "русский"}
+SUPPORTED = ("en", "ru", "id")      # languages the search, the TV and the self-test know
+DEFAULT_LANGS = ["en", "ru"]
+
+
+def wanted_languages(config: dict) -> list[str]:
+    """The subtitle languages to look for, in order (config.json "subtitle_languages")."""
+    langs = [str(x).strip().lower()[:2] for x in (config.get("subtitle_languages") or DEFAULT_LANGS)]
+    return [x for x in dict.fromkeys(langs) if x in SUPPORTED] or list(DEFAULT_LANGS)
+
+
+def preferred_language(config: dict) -> str:
+    """The language a new film starts with: the one picked last on the TV, else the first wanted one.
+    "off" = films start without subtitles."""
+    langs = wanted_languages(config)
+    pick = str(config.get("subtitle_default") or "").strip().lower()
+    return pick if pick in langs or pick == "off" else langs[0]
+
+
+def language_list(codes) -> str:
+    """["en", "ru"] -> "English and Russian"."""
+    names = [LANG_NAMES.get(c, c) for c in dict.fromkeys(codes)]
+    return names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1] if names else ""
 
 
 def tag_language(lang: str, title: str) -> str:
@@ -313,6 +355,8 @@ def tag_language(lang: str, title: str) -> str:
         return "ms"
     if lang in EN_TAGS or re.search(r"\benglish\b", t):
         return "en"
+    if lang in RU_TAGS or re.search(r"\brussian\b|русск", t):
+        return "ru"
     if lang in ("und", "", "unknown"):
         return "und"
     return lang[:3]
@@ -620,16 +664,24 @@ def lookup_imdb(info: dict) -> dict | None:
 
 # ------------------------------------------------------------------ YIFY
 
-def yify_list(imdb: str, lang_name: str = "indonesian") -> list[dict]:
+_YIFY_PAGES: dict = {}  # imdb -> (time, base, page): the same page lists every language
+
+
+def yify_list(imdb: str, lang_name: str = "english") -> list[dict]:
     for base in YIFY_BASES:
-        try:
-            page = http_get(f"{base}/movie-imdb/{imdb}", timeout=20).decode("utf-8", "replace")
-        except urllib.error.HTTPError as e:
-            if e.code == 404:
-                return []
-            continue
-        except Exception:  # noqa: BLE001
-            continue
+        hit = _YIFY_PAGES.get(imdb)
+        if hit and time.time() - hit[0] < 600:
+            base, page = hit[1], hit[2]
+        else:
+            try:
+                page = http_get(f"{base}/movie-imdb/{imdb}", timeout=20).decode("utf-8", "replace")
+            except urllib.error.HTTPError as e:
+                if e.code == 404:
+                    return []
+                continue
+            except Exception:  # noqa: BLE001
+                continue
+            _YIFY_PAGES[imdb] = (time.time(), base, page)
         out = []
         for rid, row in re.findall(r'<tr data-id="(\d+)"[^>]*>(.*?)</tr>', page, re.S):
             lang = re.search(r'class="sub-lang">([^<]+)<', row)
@@ -793,6 +845,7 @@ def find_subtitles(src: Path, display_name: str, summary: dict, tools, outdir: P
     file, no timing to the audio); call again without it once the whole file is there."""
     from media import extract_text_subs  # local import: media is a sibling module
     outdir.mkdir(parents=True, exist_ok=True)
+    langs = wanted_languages(config)
     fps = summary["video"][0]["fps"] if summary.get("video") else 23.976
     duration = float(summary.get("duration") or 0)
     tracks: list[dict] = []
@@ -823,58 +876,63 @@ def find_subtitles(src: Path, display_name: str, summary: dict, tools, outdir: P
                 continue
             tag = tag_language(s["lang"], s["title"])
             detected, _ = detect_language(cues)
-            lang = detected if detected in ("id", "ms", "en") else tag
-            if lang != "id":
-                continue  # only Indonesian is offered
-            label = "Indonesian · in the file" + (" · forced" if s["forced"] else "")
-            if s.get("title") and "indo" not in s["title"].lower():
+            lang = detected if detected in ("id", "ms", "en", "ru") else tag
+            if lang not in langs:
+                continue  # only the wanted languages are offered
+            label = f"{LANG_NAMES[lang]} · in the file" + (" · forced" if s["forced"] else "")
+            if s.get("title") and LANG_NAMES[lang].lower()[:4] not in s["title"].lower():
                 label += f" ({s['title'][:40]})"
             add_track(f"e{s['index']}", cues, lang, label, "embedded", forced=s["forced"])
-    have_id = any(t["lang"] == "id" and not t.get("forced") for t in tracks)
 
-    # 2) online, matched to the release
-    if not have_id or config.get("always_search_online"):
+    # 2) online, matched to the release: each wanted language the file doesn't carry
+    search = langs if config.get("always_search_online") else \
+        [x for x in langs if not any(t["lang"] == x and not t.get("forced") for t in tracks)]
+    if search:
         status("Looking up the movie title…")
         info = parse_release(display_name)
         ident = lookup_imdb(info)
-        status("Searching online for Indonesian subtitles…", title=ident)
-        found = online_subtitles(src, display_name, info, ident, config, duration, fps, "id", status, live=live)
-        for n, f in enumerate(found, 1):
-            base_label = f"Indonesian · {f['provider_label']}"
-            short = short_release(f.get("release") or "", info)
-            if short:
-                base_label += f" ({short})"
-            # Timing to the audio happens afterwards for every track (server.sync_tracks, line by line).
-            add_track(f"o{n}", f["cues"], "id", base_label + (" · exact file match" if f.get("hash") else ""),
-                      f["provider"], release=f["release"], synced=False, hash=bool(f.get("hash")))
+        n = 0
+        for lang in search:
+            status(f"Searching online for {LANG_NAMES[lang]} subtitles…", title=ident)
+            found = online_subtitles(src, display_name, info, ident, config, duration, fps, lang, status, live=live)
+            for f in found:
+                n += 1
+                base_label = f"{LANG_NAMES[lang]} · {f['provider_label']}"
+                short = short_release(f.get("release") or "", info)
+                if short:
+                    base_label += f" ({short})"
+                # Timing to the audio happens afterwards for every track (server.sync_tracks, line by line).
+                add_track(f"o{n}", f["cues"], lang, base_label + (" · exact file match" if f.get("hash") else ""),
+                          f["provider"], release=f["release"], synced=False, hash=bool(f.get("hash")))
 
-    # 3) pick the default: Indonesian in file > exact hash match > auto-synced > best match > Malay
+    # 3) the track the TV starts with: the best one in the language picked last on the TV (or the next
+    #    wanted language when that one wasn't found); none when the choice was "off".
+    #    In the file > exact hash match > auto-synced > best match.
     def rank(t):
         if t.get("forced"):
             return 0
-        if t["lang"] == "id":
-            if t["source"] == "embedded":
-                return 100
-            if t.get("hash"):
-                return 90
-            if t.get("synced"):
-                return 80
-            return 70
-        if t["lang"] == "ms":
-            return 40
-        return 1
-    tracks = [t for t in tracks if t["lang"] == "id"]
-    if tracks:
-        best = max(tracks, key=rank)
-        if rank(best) >= 70:
-            best["default"] = True
+        if t["source"] == "embedded":
+            return 100
+        if t.get("hash"):
+            return 90
+        if t.get("synced"):
+            return 80
+        return 70
+    tracks = [t for t in tracks if t["lang"] in langs]
+    prefer = preferred_language(config)
+    if prefer != "off":
+        for lang in [prefer] + [x for x in langs if x != prefer]:
+            pool = [t for t in tracks if t["lang"] == lang and rank(t) >= 70]
+            if pool:
+                max(pool, key=rank)["default"] = True
+                break
     return tracks
 
 
 def online_subtitles(src: Path, name: str, info: dict, ident: dict | None, config: dict, duration: float,
                      fps: float, lang: str, status, want: int = 2, live: bool = False) -> list[dict]:
-    lang3 = {"id": "ind", "ms": "msa", "en": "eng"}[lang]
-    yify_lang = {"id": "indonesian", "ms": "malay", "en": "english"}[lang]
+    lang3 = {"id": "ind", "ms": "msa", "en": "eng", "ru": "rus"}[lang]
+    yify_lang = {"id": "indonesian", "ms": "malay", "en": "english", "ru": "russian"}[lang]
     cands = []
     if ident and ident.get("type") == "movie":
         try:
@@ -928,7 +986,7 @@ def online_subtitles(src: Path, name: str, info: dict, ident: dict | None, confi
                 continue
             good.append({"provider": c["provider"], "provider_label": plabel, "release": release,
                          "cues": cues, "lang": lang, "hash": bool(c.get("hash")), "match": c["match"]})
-            status(f"Got Indonesian subtitles: {release}" if lang == "id" else f"Got subtitles: {release}")
+            status(f"Got {LANG_NAMES.get(lang, '')} subtitles: {release}".replace("Got  ", "Got "))
         except Exception as e:  # noqa: BLE001
             log.info("candidate failed (%s): %s", c.get("provider"), e)
     if not good and fallback:

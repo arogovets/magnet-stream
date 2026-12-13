@@ -393,9 +393,9 @@ async function watchStatus() {
     else if (pb.done || pb.mode === "direct") lines.push('<div class="ok">&#10003; Ready to play on the TV</div>');
     else if (pb.ready) lines.push('<div class="ok">&#10003; Watchable now; converting the rest (' + Math.round((pb.progress || 0) * 100) + "%)</div>");
     else lines.push("<div>" + escapeHtml(pb.message || "Preparing") + " &middot; " + Math.round((pb.progress || 0) * 100) + "% " + (pb.eta ? "&middot; " + fmtEta(pb.eta) : "") + "</div>");
-    const hasId = (st.tracks || []).some(t => t.lang === "id");
+    const hasSubs = (st.tracks || []).length > 0;
     if (st.state === "searching" || !st.state || st.state === "pending") lines.push("<div>Subtitles: " + escapeHtml(st.message || "searching…") + "</div>");
-    else lines.push('<div class="' + (hasId ? "ok" : "bad") + '">' + (hasId ? "&#10003; " : "") + escapeHtml(st.message || "") + "</div>");
+    else lines.push('<div class="' + (hasSubs ? "ok" : "bad") + '">' + (hasSubs ? "&#10003; " : "") + escapeHtml(st.message || "") + "</div>");
     $("status").innerHTML = lines.join("");
     const finished = (pb.done || pb.mode === "direct") && st.state && !["searching", "pending", "partial"].includes(st.state);
     statusTimer = setTimeout(watchStatus, finished ? 15000 : 2000);

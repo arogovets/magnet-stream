@@ -32,7 +32,7 @@ import subs  # noqa: E402
 import sync  # noqa: E402
 import langid  # noqa: E402
 
-VERSION = "1.5.1"
+VERSION = "1.5.1-mac"
 ROOT = Path(os.environ.get("MOVIENIGHT_ROOT") or APP_DIR.parent)
 DATA = Path(os.environ.get("MOVIENIGHT_DATA") or ROOT / "data")
 TOOLS_DIR = Path(os.environ.get("MOVIENIGHT_TOOLS") or ROOT / "tools")
@@ -80,6 +80,18 @@ def load_config() -> dict:
 
 
 CONFIG = load_config()
+
+
+def save_config() -> None:
+    """Write back what the TV changed (the subtitle language to start with); the rest of config.json stays."""
+    try:
+        cur = json.loads(CONFIG_FILE.read_text()) if CONFIG_FILE.exists() else {}
+    except Exception:  # noqa: BLE001
+        cur = {}
+    cur["subtitle_default"] = CONFIG.get("subtitle_default")
+    tmp = CONFIG_FILE.with_name(CONFIG_FILE.name + ".tmp")
+    tmp.write_text(json.dumps(cur, indent=1, ensure_ascii=False))
+    os.replace(tmp, CONFIG_FILE)
 
 
 def write_json_atomic(path: Path, data) -> None:
@@ -699,21 +711,24 @@ class Processor:
         if user_tracks:  # a file the user added wins (the newest one is first)
             for t in tracks:
                 t["default"] = t is user_tracks[0]
-        has_id = any(t["lang"] == "id" for t in tracks)
+        have = [t["lang"] for t in tracks if not t.get("forced")]
         default = next((t for t in tracks if t.get("default")), None)
-        if has_id:
-            msg = f"Indonesian subtitles ready: {default['label'] if default else ''}"
-        elif default:
-            msg = f"No Indonesian subtitles found. Using {default['label']}"
+        if have:
+            msg = f"{subs.language_list(have)} subtitles ready" + (
+                f": {default['label']}" if default else " (off for now: turn them on with the Subtitles button)")
         else:
-            msg = "No Indonesian subtitles found online. You can add a subtitle file from your phone."
+            msg = (f"No {subs.language_list(subs.wanted_languages(CONFIG))} subtitles found online. "
+                   f"You can add a subtitle file from your phone.")
         if not final and found:
             msg += " (they get timed to this file once all of it has arrived)"
         state = ("done" if tracks else "none") if final else "partial"
         STORE.update(mid, subtitles={"state": state, "message": msg, "tracks": tracks})
         prefs = (STORE.get(mid) or {}).get("prefs") or {}
-        if not prefs.get("sub_track_chosen") and default:
-            STORE.update(mid, prefs={"sub_track": default["id"]})
+        if not prefs.get("sub_track_chosen"):
+            if default:
+                STORE.update(mid, prefs={"sub_track": default["id"]})
+            elif subs.preferred_language(CONFIG) == "off":
+                STORE.update(mid, prefs={"sub_track": "off"})
 
 
 SYNC_LOCK = threading.Lock()
@@ -772,7 +787,7 @@ def audio_seconds(mid: str) -> float | None:
 
 
 def sync_tracks(mid: str, final: bool) -> None:
-    """Time every Indonesian subtitle track to this file's own audio, line by line (sync.py).
+    """Time every subtitle track to this file's own audio, line by line (sync.py).
     Each track X gets a twin "Xs" with the corrected timing, which becomes the one the TV shows.
     While the movie is still arriving this runs on the part received so far, and again later."""
     with SYNC_LOCK:  # one at a time: each one reads the movie's audio
@@ -879,13 +894,31 @@ def synced_label(base_label: str, twin: dict) -> str:
 
 def sync_message(t: dict) -> str:
     upto = int(((t.get("sync") or {}).get("audio_seconds") or 0) // 60)
+    name = subs.LANG_NAMES.get(t.get("lang"), "The")
     if not t.get("sync_final"):
-        return (f"Indonesian subtitles ready, every line timed to this film's audio. Checked line by line up to minute"
+        return (f"{name} subtitles ready, every line timed to this film's audio. Checked line by line up to minute"
                 f" {upto}; later lines use the same shift until the next check (every 25 min of film)")
     if t.get("sync_stopped"):
-        return (f"Indonesian subtitles ready. Lines up to minute {upto} are timed to this film's audio; after that the"
+        return (f"{name} subtitles ready. Lines up to minute {upto} are timed to this film's audio; after that the"
                 f" audio gave no clear match, so later lines keep the same shift")
-    return "Indonesian subtitles ready, every line timed to this film's audio"
+    return f"{name} subtitles ready, every line timed to this film's audio"
+
+
+def remember_subtitle_choice(mid: str, track_id: str) -> None:
+    """The language picked on the TV (or off) is the one the next film starts with."""
+    if track_id == "off":
+        lang = "off"
+    else:
+        m = STORE.get(mid) or {}
+        t = next((t for t in (m.get("subtitles") or {}).get("tracks", []) if t["id"] == track_id), None)
+        lang = (t or {}).get("lang")
+    if lang and (lang == "off" or lang in subs.wanted_languages(CONFIG)) and CONFIG.get("subtitle_default") != lang:
+        CONFIG["subtitle_default"] = lang
+        try:
+            save_config()
+        except OSError as e:
+            log.info("couldn't save the subtitle choice: %s", e)
+        log.info("new films start with subtitles: %s", lang)
 
 
 def release_name(m: dict) -> str:
@@ -1510,6 +1543,8 @@ class Handler(BaseHTTPRequestHandler):
                 allowed = {k: b[k] for k in ("position", "sub_track", "sub_delay", "sub_size", "renderer",
                                              "sub_track_chosen", "finished", "audio_track") if k in b}
                 STORE.update(mid, prefs=allowed)
+                if b.get("sub_track_chosen") and isinstance(b.get("sub_track"), str):
+                    remember_subtitle_choice(mid, b["sub_track"])
                 return self.send_json({"ok": True})
             if action == "select":
                 STORE.set_current(mid)
@@ -1562,7 +1597,7 @@ class Handler(BaseHTTPRequestHandler):
         (sdir / f"{tid}.srt").write_text(subs.to_srt(cues), encoding="utf-8")  # input for timing it to the audio
         for t in tracks:
             t["default"] = False
-        tracks.insert(0, {"id": tid, "lang": lang if lang != "und" else "id", "source": "user",
+        tracks.insert(0, {"id": tid, "lang": lang if lang in subs.LANG_NAMES else "und", "source": "user",
                           "label": (label or "").strip()[:80] or
                           f"{subs.LANG_NAMES.get(lang, 'Subtitle')} · your file ({safe_name(name)[:40]})",
                           "file": f"{tid}.vtt", "cues": len(cues), "default": True})

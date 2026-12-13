@@ -1,6 +1,6 @@
 """End-to-end self-test that runs on the computer itself after install.
 
-Makes a short HEVC + 5.1 test movie with an embedded Indonesian subtitle, pushes it
+Makes a short HEVC + 5.1 test movie with embedded English and Russian subtitles, pushes it
 through the real pipeline (convert -> HLS -> MP4, subtitle -> WebVTT), checks HTTP
 Range serving over the LAN address, and checks the online subtitle sources and the
 auto-sync tool. Results land in status.json ("selftest") and /api/selftest.
@@ -15,33 +15,62 @@ import traceback
 import urllib.request
 from pathlib import Path
 
-SRT_ID = """1
+SRT_EN = """1
 00:00:02,000 --> 00:00:05,000
-Selamat malam. Ini adalah uji subtitle.
+Good evening. This is a subtitle test.
 
 2
 00:00:06,000 --> 00:00:09,500
-Kalau kamu bisa baca ini, subtitle bekerja dengan baik.
+If you can read this, the subtitles work.
 
 3
 00:00:11,000 --> 00:00:14,000
-Apa kabar? Saya tidak tahu apa yang terjadi.
+How are you? I don't know what is going on.
 
 4
 00:00:15,000 --> 00:00:19,000
-Kita harus pergi sekarang, sebelum mereka datang.
+We have to go now, before they come.
 
 5
 00:00:20,000 --> 00:00:24,000
-Jangan khawatir, semua akan baik-baik saja.
+Don't worry, everything will be fine.
 
 6
 00:00:25,000 --> 00:00:29,000
-Terima kasih sudah menonton film ini bersama kami.
+Thank you for watching this film with us.
 
 7
 00:00:30,000 --> 00:00:34,000
-Ini kalimat terakhir dari uji subtitle.
+This is the last line of the subtitle test.
+"""
+
+SRT_RU = """1
+00:00:02,000 --> 00:00:05,000
+Добрый вечер. Это проверка субтитров.
+
+2
+00:00:06,000 --> 00:00:09,500
+Если ты можешь это прочитать, субтитры работают.
+
+3
+00:00:11,000 --> 00:00:14,000
+Как дела? Я не знаю, что происходит.
+
+4
+00:00:15,000 --> 00:00:19,000
+Нам надо уходить сейчас, пока они не пришли.
+
+5
+00:00:20,000 --> 00:00:24,000
+Не волнуйся, всё будет хорошо.
+
+6
+00:00:25,000 --> 00:00:29,000
+Спасибо, что смотрите этот фильм вместе с нами.
+
+7
+00:00:30,000 --> 00:00:34,000
+Это последняя строка проверки субтитров.
 """
 
 
@@ -51,22 +80,60 @@ def _http(url, headers=None, timeout=10, data=None, method=None, limit=2048):
         return r.status, dict(r.headers), r.read(limit)
 
 
+_SAY_VOICES = {"en": ["Samantha", "Alex", "Daniel", "Karen", "Moira"], "fr": ["Thomas", "Amélie", "Amelie"],
+               "ru": ["Milena", "Yuri"]}
+_NOVELTY = {"Albert", "Bad News", "Bahh", "Bells", "Boing", "Bubbles", "Cellos", "Good News", "Jester", "Organ",
+            "Superstar", "Trinoids", "Whisper", "Wobble", "Zarvox", "Junior", "Ralph", "Fred", "Kathy"}
+_voice_cache: dict = {}
+
+
+def _say_voice(lang: str):
+    """A macOS `say` voice for this language (None when none is installed)."""
+    if lang not in _voice_cache:
+        import re
+        out = subprocess.run(["say", "-v", "?"], capture_output=True, text=True, timeout=30).stdout
+        found = [(m.group(1).strip(), m.group(2)) for m in
+                 (re.match(r"^(.*?)\s+([a-z]{2,3}_[A-Z0-9]{2,3})\s+#", line) for line in out.splitlines()) if m]
+        names = [n for n, loc in found if loc.split("_")[0] == lang and n not in _NOVELTY]
+        _voice_cache[lang] = next((v for v in _SAY_VOICES.get(lang, []) if v in names), names[0] if names else None)
+    return _voice_cache[lang]
+
+
+def speak(text: str, lang: str, wav: Path, ffmpeg: str) -> bool:
+    """Test speech as a WAV file: espeak-ng (Linux) or the Mac's built-in `say`."""
+    if shutil.which("espeak-ng"):
+        # a short relative file name: espeak-ng can't write to long paths
+        r = subprocess.run(["espeak-ng", "-v", lang, "-s", "160", "-w", wav.name, text], cwd=str(wav.parent),
+                           capture_output=True, timeout=120)
+        return r.returncode == 0 and wav.exists()
+    if shutil.which("say") and _say_voice(lang):
+        aiff = wav.with_suffix(".aiff")
+        r = subprocess.run(["say", "-v", _say_voice(lang), "-r", "170", "-o", str(aiff), text],
+                           capture_output=True, timeout=180)
+        if r.returncode or not aiff.exists():
+            return False
+        r = subprocess.run([ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-i", str(aiff), "-ac", "1",
+                            "-ar", "22050", "-c:a", "pcm_s16le", str(wav)], capture_output=True, timeout=120)
+        return r.returncode == 0 and wav.exists()
+    return False
+
+
 def line_sync_check(srv, work: Path):
-    """Speak the test lines (espeak-ng) at known times, give the subtitles a wrong and sloppy timing,
-    and check that sync.py puts the lines back where they are spoken."""
+    """Speak the test lines (espeak-ng or say) at known times, give the subtitles a wrong and sloppy
+    timing, and check that sync.py puts the lines back where they are spoken."""
     import random
     import wave
 
     import numpy as np
     import sync
-    if not shutil.which("espeak-ng"):
-        return True, "skipped: no espeak-ng on this computer to make test speech"
+    if not speak("Hello.", "en", work / "say.wav", srv.TOOLS.ffmpeg):
+        return True, "skipped: no espeak-ng or say on this computer to make test speech"
     random.seed(3)
-    rate, lines = 16000, [c[2].replace("\n", " ") for c in srv.subs.parse_srt_like(SRT_ID)] * 4
+    rate, lines = 16000, [c[2].replace("\n", " ") for c in srv.subs.parse_srt_like(SRT_EN)] * 4
     track, truth, t = np.zeros(rate * 150, dtype=np.float32), [], 3.0
     for text in lines:
-        subprocess.run(["espeak-ng", "-v", "id", "-s", "165", "-w", "say.wav", text], cwd=str(work),
-                       capture_output=True, timeout=30)
+        if not speak(text, "en", work / "say.wav", srv.TOOLS.ffmpeg):
+            return False, f"couldn't make test speech for {text!r}"
         with wave.open(str(work / "say.wav")) as w:
             a = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16).astype(np.float32) / 32768
             sr = w.getframerate()
@@ -130,8 +197,6 @@ def audio_language_check(srv, work: Path):
     import langid
     if not langid.available():
         return False, "faster-whisper isn't installed"
-    if not shutil.which("espeak-ng"):
-        return True, "skipped: no espeak-ng on this computer to make test speech"
     texts = {"fr": "Bonsoir. Ce soir nous regardons un nouveau film. C'est l'histoire d'une famille qui cherche la "
                    "vérité sur son passé. La mère a laissé des lettres à ses enfants, et ils partent pour un long voyage. ",
              "en": "Good evening. Tonight we are watching a new film. It is a story about a family looking for the "
@@ -139,8 +204,8 @@ def audio_language_check(srv, work: Path):
     parts = []
     for lang, text in texts.items():
         wav = work / f"say_{lang}.wav"
-        subprocess.run(["espeak-ng", "-v", lang, "-s", "150", "-w", wav.name, text * 6], cwd=str(work),
-                       capture_output=True, timeout=120)
+        if not speak(text * 6, lang, wav, srv.TOOLS.ffmpeg):
+            return True, f"skipped: no {lang} voice (espeak-ng or say) on this computer to make test speech"
         parts.append(wav)
     mka = work / "two_languages.mka"
     r = subprocess.run([srv.TOOLS.ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-i", str(parts[0]), "-i",
@@ -272,8 +337,9 @@ def run(srv) -> dict:
     work = srv.DATA / "selftest"
     shutil.rmtree(work, ignore_errors=True)
     work.mkdir(parents=True)
-    srt = work / "id.srt"
-    srt.write_text(SRT_ID, encoding="utf-8")
+    srt, srt_ru = work / "en.srt", work / "ru.srt"
+    srt.write_text(SRT_EN, encoding="utf-8")
+    srt_ru.write_text(SRT_RU, encoding="utf-8")
     enc_list = subprocess.run([tools.ffmpeg, "-hide_banner", "-encoders"], capture_output=True, text=True).stdout
     vcodec = ["-c:v", "libx265", "-preset", "ultrafast", "-pix_fmt", "yuv420p10le"] if "libx265" in enc_list else \
         ["-c:v", "mpeg4", "-q:v", "5"]
@@ -283,10 +349,10 @@ def run(srv) -> dict:
     cmd = [tools.ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
            "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=24",
            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
-           "-i", str(srt), "-t", "36",
+           "-i", str(srt), "-i", str(srt_ru), "-t", "36",
            "-filter_complex", "[1:a]pan=5.1|FL=c0|FR=c0|FC=c0|LFE=c0|BL=c0|BR=c0[a]",
-           "-map", "0:v", "-map", "[a]", "-map", "2:s", *vcodec, *acodec, "-c:s", "srt",
-           "-metadata:s:s:0", "language=ind", str(clip)]
+           "-map", "0:v", "-map", "[a]", "-map", "2:s", "-map", "3:s", *vcodec, *acodec, "-c:s", "srt",
+           "-metadata:s:s:0", "language=eng", "-metadata:s:s:1", "language=rus", str(clip)]
     r = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
     ok("make_test_movie", r.returncode == 0 and clip.exists(), r.stderr[-300:] if r.returncode else f"{name}, {vcodec[1]}")
     if r.returncode != 0:
@@ -333,14 +399,20 @@ def run(srv) -> dict:
         ok("mp4_is_tv_safe", False, "movie.mp4 missing")
     subs_mod = srv.subs
     tracks = (m.get("subtitles") or {}).get("tracks") or []
-    idt = [t for t in tracks if t["lang"] == "id"]
-    vtt_ok = False
-    if idt:
-        vtt = (d / "subs" / idt[0]["file"]).read_text(encoding="utf-8")
-        vcues = subs_mod.parse_srt_like(vtt)
-        vtt_ok = vtt.startswith("WEBVTT") and len(vcues) == 7 and abs(vcues[0][0] - 2.0) < 0.1 \
-            and "Selamat malam" in vcues[0][2]
-    ok("embedded_indonesian_to_webvtt", vtt_ok and idt[0].get("default"), [t["label"] for t in tracks])
+    vtt_ok = {}
+    for lang, first in (("en", "Good evening"), ("ru", "Добрый вечер")):
+        tl = [t for t in tracks if t["lang"] == lang and t.get("source") == "embedded"]
+        if tl:
+            vtt = (d / "subs" / tl[0]["file"]).read_text(encoding="utf-8")
+            vcues = subs_mod.parse_srt_like(vtt)
+            vtt_ok[lang] = vtt.startswith("WEBVTT") and len(vcues) == 7 and abs(vcues[0][0] - 2.0) < 0.1 \
+                and first in vcues[0][2]
+    idt = [t for t in tracks if t["lang"] == "en" and t.get("source") == "embedded"]
+    prefer = subs_mod.preferred_language(srv.CONFIG)
+    starts = [t["lang"] for t in tracks if t.get("default")]
+    ok("embedded_subtitles_to_webvtt", vtt_ok.get("en") and vtt_ok.get("ru")
+       and starts == ([] if prefer == "off" else [prefer]),
+       f"{[t['label'] for t in tracks]}; starts with {starts or 'off'} (chosen: {prefer})")
 
     # 3) HTTP over the LAN address (what the TV uses), with Range
     info = srv.server_info()
@@ -375,22 +447,27 @@ def run(srv) -> dict:
     except Exception as e:  # noqa: BLE001
         ok("title_lookup", False, e)
     try:
-        lst = subs.yify_list("tt1375666")
-        best = None
-        if lst:
+        got, notes = [], []
+        for want in subs.wanted_languages(srv.CONFIG):
+            name_ = subs.LANG_NAMES[want]
+            lst = subs.yify_list("tt1375666", name_.lower())
+            if not lst:
+                notes.append(f"no {name_} results from YIFY Subtitles")
+                continue
             for c in lst:
-                c["m"] = max(subs.release_score(x, "Inception.2010.720p.BluRay.x264-PAHE.in.mkv", {"group": "PAHE.in"})
-                             for x in c["releases"])
+                c["m"] = max([subs.release_score(x, "Inception.2010.720p.BluRay.x264-PAHE.in.mkv", {"group": "PAHE.in"})
+                              for x in c["releases"]] or [0])
             best = max(lst, key=lambda c: c["m"])
             fname, data = subs.unzip_best(subs.http_get(best["zip"], referer=best["page"]))
             cues = subs.parse_any(data, fname)
             lang, _ = subs.detect_language(cues)
-            ok("indonesian_subtitles_online", lang == "id" and len(cues) > 500,
-               f"{len(lst)} Indonesian subtitles for Inception; downloaded '{best['releases'][0]}', {len(cues)} lines")
-        else:
-            ok("indonesian_subtitles_online", False, "no results from YIFY Subtitles")
+            got.append(lang == want and len(cues) > 500)
+            notes.append(f"{len(lst)} {name_} subtitles for Inception; downloaded '{best['releases'][0]}', "
+                         f"{len(cues)} lines, read as {lang}")
+        ok("subtitles_online", bool(got) and all(got) and len(got) == len(subs.wanted_languages(srv.CONFIG)),
+           "; ".join(notes))
     except Exception as e:  # noqa: BLE001
-        ok("indonesian_subtitles_online", False, e)
+        ok("subtitles_online", False, e)
     try:
         import subliminal  # noqa: F401
         ok("subliminal_installed", True, "Podnapisi / Addic7ed / Gestdown available")
@@ -400,7 +477,7 @@ def run(srv) -> dict:
     # 5) auto-sync: shift the subtitle by 2.5 s and let ffsubsync put it back
     try:
         if subs.ffsubsync_cmd():
-            cues = subs.parse_srt_like(SRT_ID)
+            cues = subs.parse_srt_like(SRT_EN)
             shifted = [(s + 2.5, e + 2.5, t) for s, e, t in cues] * 1
             ref = work / "ref.srt"
             ref.write_text(subs.to_srt(cues * 1), encoding="utf-8")
@@ -450,8 +527,8 @@ def run(srv) -> dict:
         ok("torrent_ready", False, e)
 
     critical = ["ffmpeg_found", "h264_encoder", "make_test_movie", "conversion_done", "mp4_is_tv_safe",
-                "embedded_indonesian_to_webvtt", "reachable_on_lan_address", "range_requests", "webvtt_served",
-                "stream_while_uploading", "indonesian_subtitles_online"]
+                "embedded_subtitles_to_webvtt", "reachable_on_lan_address", "range_requests", "webvtt_served",
+                "stream_while_uploading", "subtitles_online"]
     res["ok"] = all(checks.get(c, {}).get("ok") for c in critical)
     res["finished"] = time.strftime("%Y-%m-%d %H:%M:%S")
     res["tv_check_url"] = f"{base}/tv?movie={mid}"
