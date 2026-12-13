@@ -379,6 +379,10 @@ h1 { font-size: 7vh; margin: 2.5vh 0 1vh 0; font-weight: 700; line-height: 1.1; 
   }
 
   function onState(st) {
+    // Movie Night was updated: load the new page (not in the middle of a film; it reloads after it)
+    var ver = st.server && st.server.version;
+    if (ver && S.serverVersion && ver !== S.serverVersion && S.mode !== "player") { location.reload(); return; }
+    S.serverVersion = S.serverVersion || ver;
     // something was picked (or arrived) after this TV picked its own: follow it
     if (S.forceId && st.current && st.current.id !== S.forceId && (st.current_at || 0) > (S.pickedAt || 0)) S.forceId = null;
     var want = S.forceId || params.movie;
