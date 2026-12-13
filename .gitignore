@@ -1,0 +1,13 @@
+# made by the installer and the running app
+/data/
+/tools/
+/logs/
+/dist/
+/config.json
+/status.json
+/selftest.json
+/app.old/
+/app.new/
+__pycache__/
+*.pyc
+.DS_Store
