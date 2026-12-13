@@ -238,6 +238,14 @@ PYEOF
     sleep 1
   done
   if [ "$up" = 1 ]; then ok "Movie Night is running"; else warn "Movie Night didn't answer yet; see $LOGS"; fi
+  # The TV and the phone connect to this Mac's network address. Check that address from here: Terminal may
+  # reach the local network, while macOS (15+) limits connections a background service opens itself.
+  LAN_URL="$("$PY" -c "import json, sys; print(json.load(open(sys.argv[1]))['server']['upload_url'])" "$ROOT/status.json" 2>/dev/null || true)"
+  if [ -n "$LAN_URL" ] && curl -fs --max-time 5 "${LAN_URL%/}/api/health" >/dev/null 2>&1; then
+    ok "Answers on the local network at $LAN_URL"
+  elif [ -n "$LAN_URL" ]; then
+    warn "No answer at $LAN_URL: check System Settings > Network > Firewall"
+  fi
   step "Running the self-test (converts a sample, subtitles, network; a few minutes the first time)…"
   for _ in $(seq 1 300); do
     RESULT="$("$PY" -c "
@@ -247,12 +255,13 @@ print('wait' if s.get('running') or 'ok' not in s else ('pass' if s['ok'] else '
     [ "$RESULT" != wait ] && break
     sleep 2
   done
-  "$PY" - "$ROOT/status.json" <<'PYEOF'
+  "$PY" - "$ROOT/status.json" "$(scutil --get LocalHostName 2>/dev/null || true)" <<'PYEOF'
 import json, sys
 try:
     s = json.load(open(sys.argv[1]))
 except Exception:
     s = {}
+local_name = sys.argv[2] if len(sys.argv) > 2 else ""
 st = s.get("selftest") or {}
 for k, v in (st.get("checks") or {}).items():
     print(("  \033[32m✔\033[0m " if v["ok"] else "  \033[31m✘\033[0m ") + k.replace("_", " ")
@@ -263,6 +272,8 @@ print("\033[1m  Phone (magnet links, files):  \033[1;33m" + srv.get("upload_url"
 print("\033[1m  TV web browser (player):      \033[1;33m" + srv.get("tv_url", "?") + "\033[0m")
 for u in srv.get("alt_urls", []):
     print("  (another address of this Mac: " + u + ")")
+if local_name and srv.get("port"):
+    print(f"  (on an iPhone this works too: http://{local_name}.local:{srv['port']}/)")
 print()
 print("  Self-test: " + ("\033[1;32mPASSED\033[0m" if st.get("ok") else "\033[1;31msee above\033[0m"))
 PYEOF
@@ -274,7 +285,25 @@ PYEOF
     warn "awake while a film plays or downloads; to start one any time, turn on System Settings > Energy >"
     warn "\"Prevent automatic sleeping when the display is off\" (or run: sudo pmset -a sleep 0)."
   fi
-  echo "After a restart the service starts when you log in (for a Mac mini without a screen: turn on automatic login)."
+  # 9) after a restart or a power cut: the service starts as soon as this user is logged in
+  ME="$(id -un)"
+  FV="$(fdesetup status 2>/dev/null || true)"
+  AUTO="$(defaults read /Library/Preferences/com.apple.loginwindow autoLoginUser 2>/dev/null || true)"
+  case "$FV" in
+    *"FileVault is On"*)
+      echo "After a restart this Mac waits at the start screen for $ME's password (FileVault encrypts the disk);"
+      echo "type it once and Movie Night starts by itself." ;;
+    *)
+      if [ "$AUTO" = "$ME" ]; then
+        ok "After a restart this Mac logs in as $ME by itself, and Movie Night starts with it"
+      else
+        warn "To start by itself after a restart, turn on: System Settings > Users & Groups > Automatically log in as: $ME"
+      fi ;;
+  esac
+  if [ "$(pmset -g 2>/dev/null | awk '$1 == "autorestart" {print $2; exit}')" = 0 ]; then
+    warn "After a power cut this Mac stays off: turn on System Settings > Energy > \"Start up automatically after a power failure\""
+  fi
+  echo "macOS may say \"Background item added\": that is this service, leave it on (System Settings > General > Login Items)."
   echo "Update: run the same command again.  Logs: $LOGS"
 }
 

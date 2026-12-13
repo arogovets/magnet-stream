@@ -8,8 +8,10 @@ auto-sync tool. Results land in status.json ("selftest") and /api/selftest.
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
+import sys
 import time
 import traceback
 import urllib.request
@@ -116,6 +118,28 @@ def speak(text: str, lang: str, wav: Path, ffmpeg: str) -> bool:
                             "-ar", "22050", "-c:a", "pcm_s16le", str(wav)], capture_output=True, timeout=120)
         return r.returncode == 0 and wav.exists()
     return False
+
+
+def lan_check(info: dict, platform: str | None = None, bind: str | None = None, http=None):
+    """Does the server answer on its network address (what the TV uses)? Returns (passed, detail, base URL
+    for the next checks). macOS 15+ doesn't let a background service open connections to the local
+    network, not even to its own address, while connections coming in from the TV and the phone are
+    allowed (Apple TN3179). There, a refused self-connection only means "listen on all networks"
+    can't be tested from inside; the installer tests the address from Terminal instead."""
+    platform = platform or sys.platform
+    bind = bind if bind is not None else os.environ.get("MOVIENIGHT_BIND", "0.0.0.0")
+    http = http or _http
+    base = f"http://{info['ips'][0]}:{info['port']}"
+    try:
+        st, _, _ = http(base + "/api/health")
+        return st == 200, base, base
+    except Exception as e:  # noqa: BLE001
+        if platform == "darwin":
+            if bind != "0.0.0.0":
+                return False, f"{base}: only listening on {bind}", f"http://127.0.0.1:{info['port']}"
+            return True, (f"{base}: listening on all networks; macOS doesn't let a background service connect to "
+                          f"its own address ({e}), the installer checks it from Terminal"), f"http://127.0.0.1:{info['port']}"
+        return False, f"{base}: {e}", base
 
 
 def line_sync_check(srv, work: Path):
@@ -416,12 +440,8 @@ def run(srv) -> dict:
 
     # 3) HTTP over the LAN address (what the TV uses), with Range
     info = srv.server_info()
-    base = f"http://{info['ips'][0]}:{info['port']}"
-    try:
-        st, h, _ = _http(base + "/api/health")
-        ok("reachable_on_lan_address", st == 200, base)
-    except Exception as e:  # noqa: BLE001
-        ok("reachable_on_lan_address", False, f"{base}: {e}")
+    passed, detail, base = lan_check(info)
+    ok("reachable_on_lan_address", passed, detail)
     try:
         st, h, body = _http(base + f"/media/{mid}/mp4", {"Range": "bytes=1000-1999"})
         ok("range_requests", st == 206 and h.get("Content-Range", "").startswith("bytes 1000-1999/")
@@ -531,7 +551,7 @@ def run(srv) -> dict:
                 "stream_while_uploading", "subtitles_online"]
     res["ok"] = all(checks.get(c, {}).get("ok") for c in critical)
     res["finished"] = time.strftime("%Y-%m-%d %H:%M:%S")
-    res["tv_check_url"] = f"{base}/tv?movie={mid}"
+    res["tv_check_url"] = f"http://{info['ips'][0]}:{info['port']}/tv?movie={mid}"
     return res
 
 

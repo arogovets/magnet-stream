@@ -26,11 +26,27 @@ Remove the service: `bash ~/Movies/MovieNight/install-mac.sh --uninstall`.
 Needs **macOS 14 or newer on Apple Silicon** (13 on Intel) for magnet links; everything else also works on
 older versions.
 
-For a Mac mini without a screen:
-- **Don't let it sleep**: System Settings > Energy > *Prevent automatic sleeping when the display is off*
-  (Movie Night keeps it awake while a film plays or downloads, but the TV can't wake it up).
-- **After a restart** the service starts when you log in: turn on automatic login
-  (System Settings > Users & Groups), or log in once after each restart.
+### Starting by itself
+
+The service (a launchd agent) starts whenever this Mac's user is logged in and restarts the app if it
+ever stops. After a restart or a power cut, the installer tells you which case applies to your Mac:
+- **FileVault on** (the default on new Macs): the Mac waits at the start screen for the password; type it
+  once and Movie Night starts by itself.
+- **FileVault off**: turn on *System Settings > Users & Groups > Automatically log in as*, and the Mac
+  logs in and starts Movie Night with nobody there.
+- Also turn on *System Settings > Energy > Start up automatically after a power failure*, and
+  *Prevent automatic sleeping when the display is off* (Movie Night keeps the Mac awake while a film plays
+  or downloads, but the TV can't wake a sleeping Mac).
+
+### Local network
+
+Movie Night listens on all of the Mac's networks (port 8765), so the phone and the TV on the same Wi-Fi or
+cable network open `http://<the Mac's address>:8765`. macOS 15's *Local Network* privacy setting only limits
+connections a program opens to other devices, not connections coming in like these
+([Apple TN3179](https://developer.apple.com/documentation/technotes/tn3179-understanding-local-network-privacy)).
+The installer checks the address from Terminal and, if the macOS firewall is on, allows Movie Night through
+it. Tip: reserve the Mac's address in the router (DHCP reservation) so the TV's bookmark keeps working;
+iPhones can also use `http://<mac-name>.local:8765/`.
 
 ## Subtitles: English, Russian or off
 
